@@ -3,7 +3,7 @@ use crate::models::debit_note_event::{ReadObj, WriteObj};
 use crate::schema::pay_debit_note_event::dsl as write_dsl;
 use crate::schema::pay_debit_note_event_read::dsl as read_dsl;
 use chrono::NaiveDateTime;
-use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
+use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, RunQueryDsl};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::convert::TryInto;
@@ -99,8 +99,17 @@ impl DebitNoteEventDao<'_> {
         provider_events: Vec<Cow<'static, str>>,
     ) -> DbResult<Vec<DebitNoteEvent>> {
         readonly_transaction(self.pool, "debit_note_get_for_node_id", move |conn| {
+            let requestor_events: HashSet<_> = requestor_events.into_iter().collect();
+            let provider_events: HashSet<_> = provider_events.into_iter().collect();
+            let requestor_filter = read_dsl::role
+                .eq(Role::Requestor)
+                .and(read_dsl::event_type.eq_any(requestor_events));
+            let provider_filter = read_dsl::role
+                .eq(Role::Provider)
+                .and(read_dsl::event_type.eq_any(provider_events));
             let mut query = read_dsl::pay_debit_note_event_read
                 .filter(read_dsl::owner_id.eq(node_id))
+                .filter(requestor_filter.or(provider_filter))
                 .order_by(read_dsl::timestamp.asc())
                 .into_boxed();
             if let Some(timestamp) = after_timestamp {
@@ -113,18 +122,64 @@ impl DebitNoteEventDao<'_> {
                 query = query.limit(limit.into());
             }
             let events: Vec<ReadObj> = query.load(conn)?;
-            let requestor_events: HashSet<Cow<'static, str>> =
-                requestor_events.into_iter().collect();
-            let provider_events: HashSet<Cow<'static, str>> = provider_events.into_iter().collect();
-            events
-                .into_iter()
-                .filter(|e| match e.role {
-                    Role::Requestor => requestor_events.contains(e.event_type.as_str()),
-                    Role::Provider => provider_events.contains(e.event_type.as_str()),
-                })
-                .map(TryInto::try_into)
-                .collect()
+            events.into_iter().map(TryInto::try_into).collect()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dao::DebitNoteDao, test_support as fixture};
+
+    #[actix_rt::test]
+    async fn filters_events_by_role_before_applying_limit() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+
+        let note = fixture::debit_note(&agreement);
+        let note_id = note.debit_note_id.clone();
+        db.as_dao::<DebitNoteDao>()
+            .insert_received(note)
+            .await
+            .unwrap();
+
+        let timestamp: NaiveDateTime = "2000-01-01T00:00:00".parse().unwrap();
+        let settled = WriteObj {
+            timestamp: timestamp.adapt(),
+            ..WriteObj::new(
+                note_id.clone(),
+                fixture::requestor(),
+                DebitNoteEventType::DebitNoteSettledEvent,
+            )
+            .unwrap()
+        };
+        db.with_transaction("insert_older_debit_note_event", move |conn| {
+            diesel::insert_into(write_dsl::pay_debit_note_event)
+                .values(settled)
+                .execute(conn)?;
+            Ok::<_, crate::error::DbError>(())
+        })
+        .await
+        .unwrap();
+
+        let events = db
+            .as_dao::<DebitNoteEventDao>()
+            .get_for_node_id(
+                fixture::requestor(),
+                None,
+                Some(1),
+                None,
+                vec!["RECEIVED".into()],
+                vec!["SETTLED".into()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].debit_note_id, note_id);
+        assert_eq!(events[0].event_type.discriminant(), "RECEIVED");
     }
 }
