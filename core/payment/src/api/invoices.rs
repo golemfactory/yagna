@@ -433,7 +433,13 @@ async fn accept_invoice(
         DocumentStatus::Rejected => (),
         DocumentStatus::Failed => (),
         DocumentStatus::Accepted => return response::ok(Null),
-        DocumentStatus::Settled => return response::ok(Null),
+        // An invoice covered by debit note payments is already `Settled`, but its
+        // acceptance still has to be recorded and delivered to the provider.
+        DocumentStatus::Settled => match dao.is_accepted(invoice_id.clone(), node_id).await {
+            Ok(true) => return response::ok(Null),
+            Ok(false) => (),
+            Err(e) => return response::server_error(&e),
+        },
         DocumentStatus::Cancelled => return response::bad_request(&"Invoice cancelled"),
         DocumentStatus::Issued => return response::server_error(&"Illegal status: issued"),
     }
@@ -539,7 +545,11 @@ async fn accept_invoice(
         match async move {
             // Mark the invoice as accepted in DB
             log::trace!("Accepting Invoice [{}] in DB", invoice_id);
-            dao.accept(invoice_id.clone(), node_id).await?;
+            if !dao.accept(invoice_id.clone(), node_id).await? {
+                // Already accepted by a concurrent call; delivery is handled by
+                // that call or by payment sync.
+                return Ok(());
+            }
             log::trace!("Invoice accepted successfully for [{}]", invoice_id);
 
             log::debug!("Sending AcceptInvoice [{}] to [{}]", invoice_id, issuer_id);

@@ -325,7 +325,13 @@ async fn accept_debit_note(
         DocumentStatus::Rejected => (),
         DocumentStatus::Failed => (),
         DocumentStatus::Accepted => return response::ok(Null),
-        DocumentStatus::Settled => return response::ok(Null),
+        // A debit note paid before it was accepted is already `Settled`, but its
+        // acceptance still has to be recorded and delivered to the provider.
+        DocumentStatus::Settled => match dao.is_accepted(debit_note_id.clone(), node_id).await {
+            Ok(true) => return response::ok(Null),
+            Ok(false) => (),
+            Err(e) => return response::server_error(&e),
+        },
         DocumentStatus::Issued => return response::server_error(&"Illegal status: issued"),
         DocumentStatus::Cancelled => return response::bad_request(&"Debit note cancelled"),
     }
@@ -460,7 +466,11 @@ async fn accept_debit_note(
         match async move {
             // Mark the debit note as accepted in DB
             log::trace!("Accepting DebitNote [{}] in DB", debit_note_id);
-            dao.accept(debit_note_id.clone(), node_id).await?;
+            if !dao.accept(debit_note_id.clone(), node_id).await? {
+                // Already accepted by a concurrent call; delivery is handled by
+                // that call or by payment sync.
+                return Ok(());
+            }
             log::trace!("DebitNote accepted successfully for [{}]", debit_note_id);
 
             log::debug!(

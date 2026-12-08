@@ -99,6 +99,7 @@ impl InvoiceDao<'_> {
             };
 
             agreement::set_amount_due(&invoice.agreement_id, &owner_id, &invoice.amount, conn)?;
+            let agreement_id = invoice.agreement_id.clone();
 
             diesel::insert_into(dsl::pay_invoice)
                 .values(invoice)
@@ -124,6 +125,9 @@ impl InvoiceDao<'_> {
                 InvoiceEventType::InvoiceReceivedEvent,
                 conn,
             )?;
+
+            // Payments for the agreement's debit notes may already cover the invoice.
+            agreement::settle_paid_invoice(&agreement_id, owner_id, conn)?;
 
             Ok(())
         })
@@ -301,28 +305,56 @@ impl InvoiceDao<'_> {
         Ok(stats)
     }
 
+    /// Marks an issued invoice as delivered to the requestor.
+    ///
+    /// Only an `Issued` invoice changes status, so a repeated call never moves
+    /// an invoice back from a later status. A delivered invoice that is already
+    /// paid for becomes `Settled`.
     pub async fn mark_received(&self, invoice_id: String, owner_id: NodeId) -> DbResult<()> {
         do_with_transaction(self.pool, "invoice_dao_mark_received", move |conn| {
-            update_status(&invoice_id, owner_id, DocumentStatus::Received, conn)
+            let agreement_id: String = dsl::pay_invoice
+                .find((&invoice_id, &owner_id))
+                .select(dsl::agreement_id)
+                .first(conn)?;
+            diesel::update(
+                dsl::pay_invoice
+                    .find((&invoice_id, &owner_id))
+                    .filter(dsl::status.eq(DocumentStatus::Issued.to_string())),
+            )
+            .set(dsl::status.eq(DocumentStatus::Received.to_string()))
+            .execute(conn)?;
+            agreement::settle_paid_invoice(&agreement_id, owner_id, conn)
         })
         .await
     }
 
-    pub async fn accept(&self, invoice_id: String, owner_id: NodeId) -> DbResult<()> {
+    /// Records the acceptance of an invoice.
+    ///
+    /// Acceptance is independent of payment: an invoice that is already
+    /// `Settled` (paid before it was accepted) keeps its status, but the
+    /// acceptance is still recorded, so that it is reported to the provider
+    /// (`send_accept`) and the provider emits `InvoiceAcceptedEvent`.
+    /// An invoice that is covered by the amount already paid becomes `Settled`.
+    ///
+    /// Idempotent: returns `Ok(false)` without changing anything when the
+    /// acceptance has already been recorded, `Ok(true)` otherwise.
+    pub async fn accept(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
         do_with_transaction(self.pool, "invoice_dao_accept", move |conn| {
-            let (agreement_id, amount, role): (String, BigDecimalField, Role) = dsl::pay_invoice
-                .find((&invoice_id, &owner_id))
-                .select((dsl::agreement_id, dsl::amount, dsl::role))
-                .first(conn)?;
-            let mut events = vec![InvoiceEventType::InvoiceAcceptedEvent];
+            let (agreement_id, amount, role, status): (String, BigDecimalField, Role, String) =
+                dsl::pay_invoice
+                    .find((&invoice_id, &owner_id))
+                    .select((dsl::agreement_id, dsl::amount, dsl::role, dsl::status))
+                    .first(conn)?;
+            let status = DocumentStatus::try_from(status)?;
 
-            // Zero-amount invoices should be settled immediately.
-            let status = if amount.0.is_zero() {
-                events.push(InvoiceEventType::InvoiceSettledEvent);
-                DocumentStatus::Settled
-            } else {
-                DocumentStatus::Accepted
-            };
+            if invoice_event::exists(
+                &invoice_id,
+                owner_id,
+                &InvoiceEventType::InvoiceAcceptedEvent,
+                conn,
+            )? {
+                return Ok(false);
+            }
 
             // Accept called on provider is invoked by the requestor, meaning the status must by synchronized.
             // For requestor, a separate `mark_accept_sent` call is required to mark synchronization when the information
@@ -337,14 +369,35 @@ impl InvoiceDao<'_> {
                 .execute(conn)?;
             }
 
-            update_status(&invoice_id, owner_id, status, conn)?;
-            agreement::set_amount_accepted(&agreement_id, owner_id, &amount, conn)?;
-
-            for event in events {
-                invoice_event::create(invoice_id.clone(), owner_id, event, conn)?;
+            if status != DocumentStatus::Settled {
+                update_status(&invoice_id, owner_id, DocumentStatus::Accepted, conn)?;
             }
+            agreement::set_amount_accepted(&agreement_id, owner_id, &amount, conn)?;
+            invoice_event::create(
+                invoice_id.clone(),
+                owner_id,
+                InvoiceEventType::InvoiceAcceptedEvent,
+                conn,
+            )?;
+            // Settles the invoice if it is already paid for, including zero-amount invoices.
+            agreement::settle_paid_invoice(&agreement_id, owner_id, conn)?;
 
-            Ok(())
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Returns whether the acceptance of the document has been recorded,
+    /// independently of its status (a paid document can be `Settled` without
+    /// having been accepted).
+    pub async fn is_accepted(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
+        readonly_transaction(self.pool, "invoice_dao_is_accepted", move |conn| {
+            invoice_event::exists(
+                &invoice_id,
+                owner_id,
+                &InvoiceEventType::InvoiceAcceptedEvent,
+                conn,
+            )
         })
         .await
     }

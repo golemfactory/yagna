@@ -4,7 +4,7 @@ use crate::models::debit_note::{DebitNoteForApi, ReadObj, WriteObj};
 use crate::schema::pay_activity::dsl as activity_dsl;
 use crate::schema::pay_agreement::dsl as agreement_dsl;
 use crate::schema::pay_debit_note::dsl;
-use bigdecimal::{BigDecimal, Zero};
+use bigdecimal::BigDecimal;
 use chrono::NaiveDateTime;
 use diesel::{
     self, BoolExpressionMethods, ExpressionMethods, JoinOnDsl, OptionalExtension, QueryDsl,
@@ -194,6 +194,7 @@ impl DebitNoteDao<'_> {
                 &debit_note.total_amount_due,
                 conn,
             )?;
+            let activity_id = debit_note.activity_id.clone();
             diesel::insert_into(dsl::pay_debit_note)
                 .values(debit_note)
                 .execute(conn)?;
@@ -203,6 +204,8 @@ impl DebitNoteDao<'_> {
                 DebitNoteEventType::DebitNoteReceivedEvent,
                 conn,
             )?;
+            // Payments for earlier debit notes may already cover this one.
+            activity::settle_paid_debit_notes(&activity_id, owner_id, conn)?;
             Ok(())
         })
         .await
@@ -286,31 +289,61 @@ impl DebitNoteDao<'_> {
         .await
     }
 
+    /// Marks an issued debit note as delivered to the requestor.
+    ///
+    /// Only `Issued` debit notes change status, so a repeated call never moves
+    /// a debit note back from a later status. A delivered debit note that is
+    /// already paid for becomes `Settled`.
     pub async fn mark_received(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<()> {
         do_with_transaction(self.pool, "debit_note_dao_mark_received", move |conn| {
-            diesel::update(dsl::pay_debit_note.find((debit_note_id, owner_id)))
-                .set(dsl::status.eq(DocumentStatus::Received.to_string()))
-                .execute(conn)?;
-            Ok(())
+            let activity_id: String = dsl::pay_debit_note
+                .find((&debit_note_id, &owner_id))
+                .select(dsl::activity_id)
+                .first(conn)?;
+            diesel::update(
+                dsl::pay_debit_note
+                    .find((&debit_note_id, &owner_id))
+                    .filter(dsl::status.eq(DocumentStatus::Issued.to_string())),
+            )
+            .set(dsl::status.eq(DocumentStatus::Received.to_string()))
+            .execute(conn)?;
+            activity::settle_paid_debit_notes(&activity_id, owner_id, conn)
         })
         .await
     }
 
-    pub async fn accept(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<()> {
+    /// Records the acceptance of a debit note.
+    ///
+    /// Acceptance is independent of payment: a debit note that is already
+    /// `Settled` (paid before it was accepted) keeps its status, but the
+    /// acceptance is still recorded, so that it is reported to the provider
+    /// (`send_accept`) and the provider emits `DebitNoteAcceptedEvent`.
+    /// A debit note that is covered by the amount already paid becomes `Settled`.
+    ///
+    /// Idempotent: returns `Ok(false)` without changing anything when the
+    /// acceptance has already been recorded, `Ok(true)` otherwise.
+    pub async fn accept(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
         do_with_transaction(self.pool, "debit_note_dao_accept", move |conn| {
-            let (activity_id, amount, role): (String, BigDecimalField, Role) = dsl::pay_debit_note
-                .find((&debit_note_id, &owner_id))
-                .select((dsl::activity_id, dsl::total_amount_due, dsl::role))
-                .first(conn)?;
-            let mut events = vec![DebitNoteEventType::DebitNoteAcceptedEvent];
+            let (activity_id, amount, role, status): (String, BigDecimalField, Role, String) =
+                dsl::pay_debit_note
+                    .find((&debit_note_id, &owner_id))
+                    .select((
+                        dsl::activity_id,
+                        dsl::total_amount_due,
+                        dsl::role,
+                        dsl::status,
+                    ))
+                    .first(conn)?;
+            let status: DocumentStatus = status.try_into()?;
 
-            // Zero-amount debit notes should be settled immediately.
-            let status = if amount.0.is_zero() {
-                events.push(DebitNoteEventType::DebitNoteSettledEvent);
-                DocumentStatus::Settled
-            } else {
-                DocumentStatus::Accepted
-            };
+            if debit_note_event::exists(
+                &debit_note_id,
+                owner_id,
+                &DebitNoteEventType::DebitNoteAcceptedEvent,
+                conn,
+            )? {
+                return Ok(false);
+            }
 
             // Accept called on provider is invoked by the requestor, meaning the status must by synchronized.
             // For requestor, a separate `mark_accept_sent` call is required to mark synchronization when the information
@@ -325,13 +358,40 @@ impl DebitNoteDao<'_> {
                 .execute(conn)?;
             }
 
-            update_status(&vec![debit_note_id.clone()], owner_id, status, conn)?;
-            activity::set_amount_accepted(&activity_id, &owner_id, &amount, conn)?;
-            for event in events {
-                debit_note_event::create(debit_note_id.clone(), owner_id, event, conn)?;
+            if status != DocumentStatus::Settled {
+                update_status(
+                    &vec![debit_note_id.clone()],
+                    owner_id,
+                    DocumentStatus::Accepted,
+                    conn,
+                )?;
             }
+            activity::set_amount_accepted(&activity_id, &owner_id, &amount, conn)?;
+            debit_note_event::create(
+                debit_note_id.clone(),
+                owner_id,
+                DebitNoteEventType::DebitNoteAcceptedEvent,
+                conn,
+            )?;
+            // Settles the debit note if it is already paid for, including zero-amount debit notes.
+            activity::settle_paid_debit_notes(&activity_id, owner_id, conn)?;
 
-            Ok(())
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Returns whether the acceptance of the document has been recorded,
+    /// independently of its status (a paid document can be `Settled` without
+    /// having been accepted).
+    pub async fn is_accepted(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
+        readonly_transaction(self.pool, "debit_note_dao_is_accepted", move |conn| {
+            debit_note_event::exists(
+                &debit_note_id,
+                owner_id,
+                &DebitNoteEventType::DebitNoteAcceptedEvent,
+                conn,
+            )
         })
         .await
     }
@@ -390,7 +450,12 @@ impl DebitNoteDao<'_> {
             let read: Vec<ReadObj> = query!()
                 .filter(dsl::owner_id.eq(owner_id))
                 .filter(dsl::send_accept.eq(true))
-                .filter(dsl::status.eq(DocumentStatus::Accepted.to_string()))
+                // A debit note paid before it was accepted is `Settled`, but its acceptance
+                // still has to be delivered.
+                .filter(dsl::status.eq_any([
+                    DocumentStatus::Accepted.to_string(),
+                    DocumentStatus::Settled.to_string(),
+                ]))
                 .filter(agreement_dsl::peer_id.eq(peer_id))
                 .order_by(dsl::timestamp.desc())
                 .load(conn)?;
