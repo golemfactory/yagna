@@ -410,7 +410,7 @@ async fn accept_debit_note(
         return response::bad_request(&msg);
     }
 
-    let expenditure = (amount_to_pay > 0).then(|| SpendFromAllocationArgs {
+    let expenditure = (amount_to_pay > 0).then_some(SpendFromAllocationArgs {
         owner_id: node_id,
         allocation_id,
         agreement_id: activity.agreement_id,
