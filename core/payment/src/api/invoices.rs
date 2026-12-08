@@ -412,7 +412,6 @@ async fn accept_invoice(
     counter!("payment.invoices.requestor.accepted.call", 1);
 
     let dao: InvoiceDao = db.as_dao();
-    let sync_dao: SyncNotifsDao = db.as_dao();
 
     log::trace!("Querying DB for Invoice [{}]", invoice_id);
     let invoice = match dao.get(invoice_id.clone(), node_id).await {
@@ -432,14 +431,18 @@ async fn accept_invoice(
         DocumentStatus::Received => (),
         DocumentStatus::Rejected => (),
         DocumentStatus::Failed => (),
-        DocumentStatus::Accepted => return response::ok(Null),
         // An invoice covered by debit note payments is already `Settled`, but its
         // acceptance still has to be recorded and delivered to the provider.
-        DocumentStatus::Settled => match dao.is_accepted(invoice_id.clone(), node_id).await {
-            Ok(true) => return response::ok(Null),
-            Ok(false) => (),
-            Err(e) => return response::server_error(&e),
-        },
+        DocumentStatus::Accepted | DocumentStatus::Settled => {
+            match dao.requeue_acceptance(invoice_id.clone(), node_id).await {
+                Ok(true) => {
+                    SYNC_NOTIFS_NOTIFY.notify_one();
+                    return response::ok(Null);
+                }
+                Ok(false) => (),
+                Err(e) => return response::server_error(&e),
+            }
+        }
         DocumentStatus::Cancelled => return response::bad_request(&"Invoice cancelled"),
         DocumentStatus::Issued => return response::server_error(&"Illegal status: issued"),
     }
@@ -521,21 +524,20 @@ async fn accept_invoice(
         return response::bad_request(&msg);
     }
 
-    if amount_to_pay > 0 {
-        match db
-            .as_dao::<AllocationDao>()
-            .spend_from_allocation_transaction(SpendFromAllocationArgs {
-                owner_id: node_id,
-                allocation_id: allocation_id.clone(),
-                agreement_id: agreement_id.clone(),
-                activity_id: None,
-                amount: amount_to_pay.clone(),
-            })
-            .await
-        {
-            Ok(_) => (),
-            Err(e) => return response::server_error(&e),
-        }
+    let expenditure = (amount_to_pay > 0).then(|| SpendFromAllocationArgs {
+        owner_id: node_id,
+        allocation_id,
+        agreement_id: agreement_id.clone(),
+        activity_id: None,
+        amount: amount_to_pay,
+    });
+    match dao
+        .accept_with_expenditure(invoice_id.clone(), node_id, expenditure)
+        .await
+    {
+        Ok(true) => SYNC_NOTIFS_NOTIFY.notify_one(),
+        Ok(false) => return response::ok(Null),
+        Err(e) => return response::server_error(&e),
     }
 
     let timeout = query.timeout.unwrap_or(params::DEFAULT_ACK_TIMEOUT);
@@ -543,15 +545,6 @@ async fn accept_invoice(
         let issuer_id = invoice.issuer_id;
         let accept_msg = AcceptInvoice::new(invoice_id.clone(), acceptance, issuer_id);
         match async move {
-            // Mark the invoice as accepted in DB
-            log::trace!("Accepting Invoice [{}] in DB", invoice_id);
-            if !dao.accept(invoice_id.clone(), node_id).await? {
-                // Already accepted by a concurrent call; delivery is handled by
-                // that call or by payment sync.
-                return Ok(());
-            }
-            log::trace!("Invoice accepted successfully for [{}]", invoice_id);
-
             log::debug!("Sending AcceptInvoice [{}] to [{}]", invoice_id, issuer_id);
             let send_result = ya_net::from(node_id)
                 .to(issuer_id)
@@ -560,13 +553,11 @@ async fn accept_invoice(
                 .await;
 
             if let Ok(response) = send_result {
+                response?;
                 log::debug!("AcceptInvoice delivered for [{invoice_id}]");
                 dao.mark_accept_sent(invoice_id.clone(), node_id).await?;
-                response?;
             } else {
                 log::debug!("AcceptInvoice not delivered for [{invoice_id}]");
-                sync_dao.upsert(issuer_id).await?;
-                SYNC_NOTIFS_NOTIFY.notify_one();
             }
 
             Ok(())

@@ -304,7 +304,6 @@ async fn accept_debit_note(
     counter!("payment.debit_notes.requestor.accepted.call", 1);
 
     let dao: DebitNoteDao = db.as_dao();
-    let sync_dao: SyncNotifsDao = db.as_dao();
 
     log::trace!("Querying DB for Debit Note [{}]", debit_note_id);
     let debit_note: DebitNote = match dao.get(debit_note_id.clone(), Some(node_id)).await {
@@ -320,18 +319,32 @@ async fn accept_debit_note(
         return response::bad_request(&"Invalid amount accepted");
     }
 
+    match db
+        .as_dao::<InvoiceDao>()
+        .exists_for_agreement(debit_note.agreement_id.clone(), node_id)
+        .await
+    {
+        Ok(true) => return response::ok(Null),
+        Ok(false) => (),
+        Err(e) => return response::server_error(&e),
+    }
+
     match debit_note.status {
         DocumentStatus::Received => (),
         DocumentStatus::Rejected => (),
         DocumentStatus::Failed => (),
-        DocumentStatus::Accepted => return response::ok(Null),
         // A debit note paid before it was accepted is already `Settled`, but its
         // acceptance still has to be recorded and delivered to the provider.
-        DocumentStatus::Settled => match dao.is_accepted(debit_note_id.clone(), node_id).await {
-            Ok(true) => return response::ok(Null),
-            Ok(false) => (),
-            Err(e) => return response::server_error(&e),
-        },
+        DocumentStatus::Accepted | DocumentStatus::Settled => {
+            match dao.requeue_acceptance(debit_note_id.clone(), node_id).await {
+                Ok(true) => {
+                    SYNC_NOTIFS_NOTIFY.notify_one();
+                    return response::ok(Null);
+                }
+                Ok(false) => (),
+                Err(e) => return response::server_error(&e),
+            }
+        }
         DocumentStatus::Issued => return response::server_error(&"Illegal status: issued"),
         DocumentStatus::Cancelled => return response::bad_request(&"Debit note cancelled"),
     }
@@ -349,51 +362,6 @@ async fn accept_debit_note(
     {
         Ok(Some(activity)) => activity,
         Ok(None) => return response::server_error(&format!("Activity {} not found", activity_id)),
-        Err(e) => return response::server_error(&e),
-    };
-    //check if invoice exists and accepted for this activity
-    match db
-        .as_dao::<InvoiceDao>()
-        .get_by_agreement(activity.agreement_id.clone(), node_id)
-        .await
-    {
-        Ok(Some(invoice)) => match invoice.status {
-            DocumentStatus::Issued => {
-                log::error!(
-                    "Wrong status [{}] for invoice [{}] for Activity [{}] and agreement [{}]",
-                    invoice.status,
-                    invoice.invoice_id,
-                    activity_id,
-                    activity.agreement_id
-                );
-                return response::server_error(&"Wrong status for invoice");
-            }
-            DocumentStatus::Received => {
-                log::warn!("Received debit note [{}] for freshly received invoice [{}] for Activity [{}] and agreement [{}]",
-                        debit_note_id,
-                        invoice.invoice_id,
-                        activity_id,
-                        activity.agreement_id
-                    );
-            }
-            DocumentStatus::Accepted
-            | DocumentStatus::Rejected
-            | DocumentStatus::Failed
-            | DocumentStatus::Settled
-            | DocumentStatus::Cancelled => {
-                log::info!("Received debit note [{}] for already existing invoice [{}] with status {} for Activity [{}] and agreement [{}]",
-                        debit_note_id,
-                        invoice.invoice_id,
-                        invoice.status,
-                        activity_id,
-                        activity.agreement_id
-                    );
-                return response::ok(Null);
-            }
-        },
-        Ok(None) => {
-            //no problem, ignore
-        }
         Err(e) => return response::server_error(&e),
     };
     let amount_to_pay = &debit_note.total_amount_due - &activity.total_amount_accepted.0;
@@ -442,21 +410,20 @@ async fn accept_debit_note(
         return response::bad_request(&msg);
     }
 
-    if amount_to_pay > 0 {
-        match db
-            .as_dao::<AllocationDao>()
-            .spend_from_allocation_transaction(SpendFromAllocationArgs {
-                owner_id: node_id,
-                allocation_id: allocation_id.clone(),
-                agreement_id: activity.agreement_id.clone(),
-                activity_id: Some(activity.id.clone()),
-                amount: amount_to_pay.clone(),
-            })
-            .await
-        {
-            Ok(_) => (),
-            Err(e) => return response::server_error(&e),
-        }
+    let expenditure = (amount_to_pay > 0).then(|| SpendFromAllocationArgs {
+        owner_id: node_id,
+        allocation_id,
+        agreement_id: activity.agreement_id,
+        activity_id: Some(activity.id),
+        amount: amount_to_pay,
+    });
+    match dao
+        .accept_with_expenditure(debit_note_id.clone(), node_id, expenditure)
+        .await
+    {
+        Ok(true) => SYNC_NOTIFS_NOTIFY.notify_one(),
+        Ok(false) => return response::ok(Null),
+        Err(e) => return response::server_error(&e),
     }
 
     let timeout = query.timeout.unwrap_or(params::DEFAULT_ACK_TIMEOUT);
@@ -464,15 +431,6 @@ async fn accept_debit_note(
         let issuer_id = debit_note.issuer_id;
         let accept_msg = AcceptDebitNote::new(debit_note_id.clone(), acceptance, issuer_id);
         match async move {
-            // Mark the debit note as accepted in DB
-            log::trace!("Accepting DebitNote [{}] in DB", debit_note_id);
-            if !dao.accept(debit_note_id.clone(), node_id).await? {
-                // Already accepted by a concurrent call; delivery is handled by
-                // that call or by payment sync.
-                return Ok(());
-            }
-            log::trace!("DebitNote accepted successfully for [{}]", debit_note_id);
-
             log::debug!(
                 "Sending AcceptDebitNote [{}] to [{}]",
                 debit_note_id,
@@ -485,13 +443,11 @@ async fn accept_debit_note(
                 .await;
 
             if let Ok(response) = send_result {
+                response?;
                 log::debug!("AcceptDebitNote delivered");
                 dao.mark_accept_sent(debit_note_id.clone(), node_id).await?;
-                response?;
             } else {
                 log::debug!("AcceptDebitNote not delivered");
-                sync_dao.upsert(issuer_id).await?;
-                SYNC_NOTIFS_NOTIFY.notify_one();
             }
 
             Ok(())

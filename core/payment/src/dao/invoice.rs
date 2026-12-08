@@ -1,4 +1,6 @@
-use crate::dao::{agreement, invoice_event};
+use crate::dao::{
+    agreement, invoice_event, spend_from_allocation, sync_notifs, SpendFromAllocationArgs,
+};
 use crate::error::{DbError, DbResult};
 use crate::models::invoice::{equivalent, InvoiceXActivity, ReadObj, WriteObj};
 use crate::schema::pay_agreement::dsl as agreement_dsl;
@@ -71,8 +73,21 @@ pub fn update_status(
     Ok(())
 }
 
+pub(super) fn exists_for_agreement(
+    agreement_id: &str,
+    owner_id: NodeId,
+    conn: &mut ConnType,
+) -> DbResult<bool> {
+    Ok(diesel::select(diesel::dsl::exists(
+        dsl::pay_invoice
+            .filter(dsl::agreement_id.eq(agreement_id))
+            .filter(dsl::owner_id.eq(owner_id)),
+    ))
+    .get_result(conn)?)
+}
+
 impl InvoiceDao<'_> {
-    async fn insert(&self, invoice: WriteObj, activity_ids: Vec<String>) -> DbResult<()> {
+    async fn insert(&self, invoice: WriteObj, mut activity_ids: Vec<String>) -> DbResult<()> {
         let invoice_id = invoice.id.clone();
         let owner_id = invoice.owner_id;
         let role = invoice.role.clone();
@@ -89,13 +104,20 @@ impl InvoiceDao<'_> {
                 .first(conn)
                 .optional()?
             {
-                return match equivalent(&read_invoice, &invoice) {
-                    true => Ok(()),
-                    false => Err(DbError::Integrity(
-                        "Invoice with the same id and different content already exists."
-                            .to_string(),
-                    )),
-                };
+                let mut stored_activity_ids: Vec<String> = activity_dsl::pay_invoice_x_activity
+                    .filter(activity_dsl::invoice_id.eq(&invoice_id))
+                    .filter(activity_dsl::owner_id.eq(owner_id))
+                    .select(activity_dsl::activity_id)
+                    .load(conn)?;
+                stored_activity_ids.sort_unstable();
+                activity_ids.sort_unstable();
+                // The local status may have advanced since the initial delivery.
+                if equivalent(&read_invoice, &invoice) && stored_activity_ids == activity_ids {
+                    return Ok(());
+                }
+                return Err(DbError::Integrity(
+                    "Invoice with the same id and different content already exists.".to_string(),
+                ));
             };
 
             agreement::set_amount_due(&invoice.agreement_id, &owner_id, &invoice.amount, conn)?;
@@ -231,6 +253,19 @@ impl InvoiceDao<'_> {
         .await
     }
 
+    pub async fn exists_for_agreement(
+        &self,
+        agreement_id: String,
+        owner_id: NodeId,
+    ) -> DbResult<bool> {
+        readonly_transaction(
+            self.pool,
+            "invoice_dao_exists_for_agreement",
+            move |conn| exists_for_agreement(&agreement_id, owner_id, conn),
+        )
+        .await
+    }
+
     pub async fn get_many(
         &self,
         invoice_ids: Vec<String>,
@@ -339,12 +374,27 @@ impl InvoiceDao<'_> {
     /// Idempotent: returns `Ok(false)` without changing anything when the
     /// acceptance has already been recorded, `Ok(true)` otherwise.
     pub async fn accept(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
+        self.accept_with_expenditure(invoice_id, owner_id, None).await
+    }
+
+    pub(crate) async fn accept_with_expenditure(
+        &self,
+        invoice_id: String,
+        owner_id: NodeId,
+        expenditure: Option<SpendFromAllocationArgs>,
+    ) -> DbResult<bool> {
         do_with_transaction(self.pool, "invoice_dao_accept", move |conn| {
-            let (agreement_id, amount, role, status): (String, BigDecimalField, Role, String) =
-                dsl::pay_invoice
-                    .find((&invoice_id, &owner_id))
-                    .select((dsl::agreement_id, dsl::amount, dsl::role, dsl::status))
-                    .first(conn)?;
+            let (agreement_id, amount, role, status, peer_id) = query!()
+                .filter(dsl::id.eq(&invoice_id))
+                .filter(dsl::owner_id.eq(owner_id))
+                .select((
+                    dsl::agreement_id,
+                    dsl::amount,
+                    dsl::role,
+                    dsl::status,
+                    agreement_dsl::peer_id,
+                ))
+                .first::<(String, BigDecimalField, Role, String, NodeId)>(conn)?;
             let status = DocumentStatus::try_from(status)?;
 
             if invoice_event::exists(
@@ -356,9 +406,10 @@ impl InvoiceDao<'_> {
                 return Ok(false);
             }
 
-            // Accept called on provider is invoked by the requestor, meaning the status must by synchronized.
-            // For requestor, a separate `mark_accept_sent` call is required to mark synchronization when the information
-            // is delivered to the Provider.
+            if let Some(expenditure) = expenditure {
+                spend_from_allocation(conn, expenditure)?;
+            }
+
             if role == Role::Requestor {
                 diesel::update(
                     dsl::pay_invoice
@@ -367,6 +418,7 @@ impl InvoiceDao<'_> {
                 )
                 .set(dsl::send_accept.eq(true))
                 .execute(conn)?;
+                sync_notifs::upsert(peer_id, conn)?;
             }
 
             if status != DocumentStatus::Settled {
@@ -387,17 +439,25 @@ impl InvoiceDao<'_> {
         .await
     }
 
-    /// Returns whether the acceptance of the document has been recorded,
-    /// independently of its status (a paid document can be `Settled` without
-    /// having been accepted).
-    pub async fn is_accepted(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
-        readonly_transaction(self.pool, "invoice_dao_is_accepted", move |conn| {
-            invoice_event::exists(
-                &invoice_id,
-                owner_id,
-                &InvoiceEventType::InvoiceAcceptedEvent,
-                conn,
-            )
+    /// Returns whether the invoice was accepted and requeues any pending confirmation.
+    pub async fn requeue_acceptance(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
+        do_with_transaction(self.pool, "invoice_dao_requeue_acceptance", move |conn| {
+            let (status, pending, peer_id): (String, bool, NodeId) = query!()
+                .filter(dsl::id.eq(&invoice_id))
+                .filter(dsl::owner_id.eq(owner_id))
+                .select((dsl::status, dsl::send_accept, agreement_dsl::peer_id))
+                .first(conn)?;
+            if pending {
+                sync_notifs::retry(peer_id, conn)?;
+                return Ok(true);
+            }
+            Ok(status == DocumentStatus::Accepted.to_string()
+                || invoice_event::exists(
+                    &invoice_id,
+                    owner_id,
+                    &InvoiceEventType::InvoiceAcceptedEvent,
+                    conn,
+                )?)
         })
         .await
     }
@@ -612,4 +672,78 @@ fn join_invoices_with_activities(
             invoice.into_api_model(activity_ids)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dao::SyncNotifsDao;
+    use crate::test_support as fixture;
+    use chrono::Duration;
+
+    #[actix_rt::test]
+    async fn duplicate_delivery_can_acknowledge_an_already_settled_invoice() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let invoices: InvoiceDao = db.as_dao();
+        let owner = fixture::requestor();
+        let mut invoice = fixture::invoice(&agreement);
+        invoice.amount = BigDecimal::zero();
+        invoice.activity_ids = vec![fixture::ACTIVITY.into()];
+
+        invoices.insert_received(invoice.clone()).await.unwrap();
+        invoices.insert_received(invoice.clone()).await.unwrap();
+        let stored = invoices
+            .get(invoice.invoice_id.clone(), owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, DocumentStatus::Settled);
+
+        invoice.activity_ids.clear();
+        assert!(matches!(
+            invoices.insert_received(invoice).await,
+            Err(DbError::Integrity(_))
+        ));
+    }
+
+    #[actix_rt::test]
+    async fn acceptance_is_queued_and_a_retry_recovers_a_missing_notification() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        let owner = fixture::requestor();
+        let peer = fixture::provider();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let invoices: InvoiceDao = db.as_dao();
+        let notifications: SyncNotifsDao = db.as_dao();
+        let invoice = fixture::invoice(&agreement);
+        let invoice_id = invoice.invoice_id.clone();
+        invoices.insert_received(invoice).await.unwrap();
+
+        assert!(invoices
+            .accept(invoice_id.clone(), owner)
+            .await
+            .unwrap());
+        let queued = notifications.list().await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, peer);
+
+        notifications
+            .drop_before(peer, queued[0].last_ping - Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(notifications.list().await.unwrap().len(), 1);
+
+        notifications.drop(peer).await.unwrap();
+        assert!(notifications.list().await.unwrap().is_empty());
+        assert!(invoices
+            .requeue_acceptance(invoice_id.clone(), owner)
+            .await
+            .unwrap());
+        assert_eq!(notifications.list().await.unwrap().len(), 1);
+        assert_eq!(invoices.unsent_accepted(owner, peer).await.unwrap().len(), 1);
+
+        assert!(!invoices.accept(invoice_id, owner).await.unwrap());
+    }
 }

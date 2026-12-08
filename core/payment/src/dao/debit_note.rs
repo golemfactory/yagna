@@ -1,9 +1,12 @@
-use crate::dao::{activity, debit_note_event};
+use crate::dao::{
+    activity, debit_note_event, invoice, spend_from_allocation, sync_notifs, SpendFromAllocationArgs,
+};
 use crate::error::{DbError, DbResult};
 use crate::models::debit_note::{DebitNoteForApi, ReadObj, WriteObj};
 use crate::schema::pay_activity::dsl as activity_dsl;
 use crate::schema::pay_agreement::dsl as agreement_dsl;
 use crate::schema::pay_debit_note::dsl;
+use crate::schema::pay_invoice::dsl as invoice_dsl;
 use bigdecimal::BigDecimal;
 use chrono::NaiveDateTime;
 use diesel::{
@@ -131,6 +134,16 @@ impl DebitNoteDao<'_> {
     ) -> DbResult<String> {
         check_amount_not_negative(&debit_note.total_amount_due)?;
         do_with_transaction(self.pool, "debit_note_dao_create_new", move |conn| {
+            let agreement_id: String = activity_dsl::pay_activity
+                .find((&debit_note.activity_id, issuer_id))
+                .select(activity_dsl::agreement_id)
+                .first(conn)?;
+            if invoice::exists_for_agreement(&agreement_id, issuer_id, conn)? {
+                return Err(DbError::Query(
+                    "The agreement already has a final invoice".into(),
+                ));
+            }
+
             let (previous_debit_note_id, debit_nonce) = match dsl::pay_debit_note
                 .select((dsl::id, dsl::debit_nonce))
                 .filter(dsl::activity_id.eq(&debit_note.activity_id))
@@ -171,6 +184,11 @@ impl DebitNoteDao<'_> {
     pub async fn insert_received(&self, debit_note: DebitNote) -> DbResult<()> {
         check_amount_not_negative(&debit_note.total_amount_due)?;
         do_with_transaction(self.pool, "debit_note_dao_insert_received", move |conn| {
+            if invoice::exists_for_agreement(&debit_note.agreement_id, debit_note.recipient_id, conn)?
+            {
+                return Ok(());
+            }
+
             let (previous_debit_note_id, debit_nonce) = match dsl::pay_debit_note
                 .select((dsl::id, dsl::debit_nonce))
                 .filter(dsl::activity_id.eq(&debit_note.activity_id))
@@ -320,34 +338,48 @@ impl DebitNoteDao<'_> {
     /// (`send_accept`) and the provider emits `DebitNoteAcceptedEvent`.
     /// A debit note that is covered by the amount already paid becomes `Settled`.
     ///
-    /// Idempotent: returns `Ok(false)` without changing anything when the
-    /// acceptance has already been recorded, `Ok(true)` otherwise.
+    /// Returns whether an acceptance was recorded. An existing acceptance or a
+    /// final invoice for the agreement makes a late acceptance a no-op.
     pub async fn accept(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
+        self.accept_with_expenditure(debit_note_id, owner_id, None).await
+    }
+
+    pub(crate) async fn accept_with_expenditure(
+        &self,
+        debit_note_id: String,
+        owner_id: NodeId,
+        expenditure: Option<SpendFromAllocationArgs>,
+    ) -> DbResult<bool> {
         do_with_transaction(self.pool, "debit_note_dao_accept", move |conn| {
-            let (activity_id, amount, role, status): (String, BigDecimalField, Role, String) =
-                dsl::pay_debit_note
-                    .find((&debit_note_id, &owner_id))
-                    .select((
-                        dsl::activity_id,
-                        dsl::total_amount_due,
-                        dsl::role,
-                        dsl::status,
-                    ))
-                    .first(conn)?;
+            let (activity_id, amount, role, status, agreement_id, peer_id) = query!()
+                .filter(dsl::id.eq(&debit_note_id))
+                .filter(dsl::owner_id.eq(owner_id))
+                .select((
+                    dsl::activity_id,
+                    dsl::total_amount_due,
+                    dsl::role,
+                    dsl::status,
+                    activity_dsl::agreement_id,
+                    agreement_dsl::peer_id,
+                ))
+                .first::<(String, BigDecimalField, Role, String, String, NodeId)>(conn)?;
             let status: DocumentStatus = status.try_into()?;
 
-            if debit_note_event::exists(
-                &debit_note_id,
-                owner_id,
-                &DebitNoteEventType::DebitNoteAcceptedEvent,
-                conn,
-            )? {
+            if invoice::exists_for_agreement(&agreement_id, owner_id, conn)?
+                || debit_note_event::exists(
+                    &debit_note_id,
+                    owner_id,
+                    &DebitNoteEventType::DebitNoteAcceptedEvent,
+                    conn,
+                )?
+            {
                 return Ok(false);
             }
 
-            // Accept called on provider is invoked by the requestor, meaning the status must by synchronized.
-            // For requestor, a separate `mark_accept_sent` call is required to mark synchronization when the information
-            // is delivered to the Provider.
+            if let Some(expenditure) = expenditure {
+                spend_from_allocation(conn, expenditure)?;
+            }
+
             if role == Role::Requestor {
                 diesel::update(
                     dsl::pay_debit_note
@@ -356,6 +388,7 @@ impl DebitNoteDao<'_> {
                 )
                 .set(dsl::send_accept.eq(true))
                 .execute(conn)?;
+                sync_notifs::upsert(peer_id, conn)?;
             }
 
             if status != DocumentStatus::Settled {
@@ -381,17 +414,34 @@ impl DebitNoteDao<'_> {
         .await
     }
 
-    /// Returns whether the acceptance of the document has been recorded,
-    /// independently of its status (a paid document can be `Settled` without
-    /// having been accepted).
-    pub async fn is_accepted(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
-        readonly_transaction(self.pool, "debit_note_dao_is_accepted", move |conn| {
-            debit_note_event::exists(
-                &debit_note_id,
-                owner_id,
-                &DebitNoteEventType::DebitNoteAcceptedEvent,
-                conn,
-            )
+    /// Returns whether the note was accepted and requeues any pending confirmation.
+    pub async fn requeue_acceptance(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
+        do_with_transaction(self.pool, "debit_note_dao_requeue_acceptance", move |conn| {
+            let (status, pending, agreement_id, peer_id) = query!()
+                .filter(dsl::id.eq(&debit_note_id))
+                .filter(dsl::owner_id.eq(owner_id))
+                .select((
+                    dsl::status,
+                    dsl::send_accept,
+                    activity_dsl::agreement_id,
+                    agreement_dsl::peer_id,
+                ))
+                .first::<(String, bool, String, NodeId)>(conn)?;
+            if invoice::exists_for_agreement(&agreement_id, owner_id, conn)? {
+                return Ok(true);
+            }
+
+            if pending {
+                sync_notifs::retry(peer_id, conn)?;
+                return Ok(true);
+            }
+            Ok(status == DocumentStatus::Accepted.to_string()
+                || debit_note_event::exists(
+                    &debit_note_id,
+                    owner_id,
+                    &DebitNoteEventType::DebitNoteAcceptedEvent,
+                    conn,
+                )?)
         })
         .await
     }
@@ -456,6 +506,11 @@ impl DebitNoteDao<'_> {
                     DocumentStatus::Accepted.to_string(),
                     DocumentStatus::Settled.to_string(),
                 ]))
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    invoice_dsl::pay_invoice
+                        .filter(invoice_dsl::agreement_id.eq(activity_dsl::agreement_id))
+                        .filter(invoice_dsl::owner_id.eq(dsl::owner_id)),
+                )))
                 .filter(agreement_dsl::peer_id.eq(peer_id))
                 .order_by(dsl::timestamp.desc())
                 .load(conn)?;
@@ -518,4 +573,97 @@ impl DebitNoteDao<'_> {
     //     })
     //     .await
     // }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dao::{AgreementDao, InvoiceDao};
+    use crate::test_support as fixture;
+    use chrono::Utc;
+    use ya_client_model::payment::NewInvoice;
+
+    #[actix_rt::test]
+    async fn final_invoice_supersedes_late_debit_note_acceptance() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        let provider = fixture::provider();
+        fixture::seed_activity(&db, &agreement, Role::Provider).await;
+        let notes: DebitNoteDao = db.as_dao();
+        let invoices: InvoiceDao = db.as_dao();
+
+        let note_id = notes
+            .create_new(
+                NewDebitNote {
+                    activity_id: fixture::ACTIVITY.into(),
+                    total_amount_due: 10.into(),
+                    usage_counter_vector: None,
+                    payment_due_date: None,
+                },
+                provider,
+            )
+            .await
+            .unwrap();
+        notes
+            .mark_received(note_id.clone(), provider)
+            .await
+            .unwrap();
+
+        let invoice_id = invoices
+            .create_new(
+                NewInvoice {
+                    agreement_id: agreement.agreement_id.clone(),
+                    activity_ids: Some(vec![fixture::ACTIVITY.into()]),
+                    amount: 10.into(),
+                    payment_due_date: Utc::now(),
+                },
+                provider,
+            )
+            .await
+            .unwrap();
+
+        assert!(!notes.accept(note_id.clone(), provider).await.unwrap());
+        invoices
+            .mark_received(invoice_id.clone(), provider)
+            .await
+            .unwrap();
+        assert!(invoices.accept(invoice_id, provider).await.unwrap());
+        assert!(!notes.accept(note_id, provider).await.unwrap());
+        let agreement = db
+            .as_dao::<AgreementDao>()
+            .get(agreement.agreement_id, provider)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agreement.total_amount_accepted.0, BigDecimal::from(10));
+    }
+
+    #[actix_rt::test]
+    async fn final_invoice_supersedes_queued_acceptances_and_late_delivery() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        let owner = fixture::requestor();
+        let peer = fixture::provider();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let notes: DebitNoteDao = db.as_dao();
+        let invoices: InvoiceDao = db.as_dao();
+
+        let note = fixture::debit_note(&agreement);
+        let note_id = note.debit_note_id.clone();
+        notes.insert_received(note).await.unwrap();
+        assert!(notes.accept(note_id, owner).await.unwrap());
+        assert_eq!(notes.unsent_accepted(owner, peer).await.unwrap().len(), 1);
+
+        invoices
+            .insert_received(fixture::invoice(&agreement))
+            .await
+            .unwrap();
+        assert!(notes.unsent_accepted(owner, peer).await.unwrap().is_empty());
+
+        let mut late = fixture::debit_note(&agreement);
+        late.total_amount_due = 20.into();
+        let late_id = late.debit_note_id.clone();
+        notes.insert_received(late).await.unwrap();
+        assert!(notes.get(late_id, Some(owner)).await.unwrap().is_none());
+    }
 }
