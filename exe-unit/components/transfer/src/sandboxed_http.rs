@@ -4,7 +4,7 @@ use actix_http::{Method, Payload, StatusCode};
 use awc::ClientResponse;
 use bytes::Bytes;
 use futures::Stream;
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{LookupIpStrategy, ResolverConfig, ResolverOpts};
 use hickory_resolver::{net::runtime::TokioRuntimeProvider, TokioResolver};
 use ipnet::IpNet;
 use std::cell::OnceCell;
@@ -25,6 +25,29 @@ pub type SandboxedHttpResponse = ClientResponse<Decoder<Payload>>;
 ///
 /// DNS queries use Cloudflare DNS-over-HTTPS without consulting the system
 /// resolver or hosts file. The validated address is pinned to the request.
+///
+/// # Address family selection
+///
+/// The resolver uses [`LookupIpStrategy::Ipv4thenIpv6`]: AAAA records are
+/// queried only when a name has no A records. This matches the behaviour of
+/// yagna 0.18.1 (trust-dns-resolver 0.22). hickory-resolver 0.26 defaults to
+/// AAAA-first ordering, and because only the first allowed address is used,
+/// providers without IPv6 connectivity failed with `ENETUNREACH`.
+///
+/// Known limitations, to be improved in the future:
+/// - IPv6 is never used for dual-stack names, even when the provider has
+///   working IPv6.
+/// - If all A records are non-public, AAAA records are not consulted, so a
+///   public IPv6 address of the same name is not used.
+/// - Only one address is tried; there is no fallback to the next address
+///   on connection failure.
+///
+/// The system resolver avoids these problems by ordering addresses by
+/// reachability (RFC 6724), and curl adds Happy Eyeballs (RFC 8305) on top of
+/// that. A possible improvement: query both families, drop addresses without
+/// a route (an unprivileged UDP `connect()` per address, which sends no
+/// packets, and rejecting link-local source addresses), prefer IPv6 when it
+/// is routable, and fall back to the next address on connection errors.
 #[derive(Clone)]
 pub struct SandboxedHttpClient {
     inner: awc::Client,
@@ -150,6 +173,8 @@ impl SandboxedHttpClient {
         match self.resolver.get_or_init(|| {
             let mut options = ResolverOpts::default();
             options.use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+            // See "Address family selection" on `SandboxedHttpClient`.
+            options.ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
             TokioResolver::builder_with_config(
                 ResolverConfig::https(&hickory_resolver::config::CLOUDFLARE),
                 TokioRuntimeProvider::default(),
@@ -415,12 +440,16 @@ mod tests {
     use std::sync::Arc;
 
     #[actix_rt::test]
-    async fn resolver_initializes_tls_without_hosts_file() {
+    async fn resolver_initializes_tls_without_hosts_file_preferring_ipv4() {
         let client = SandboxedHttpClient::new();
         let resolver = client.resolver().unwrap();
         assert_eq!(
             resolver.options().use_hosts_file,
             hickory_resolver::config::ResolveHosts::Never
+        );
+        assert_eq!(
+            resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv4thenIpv6
         );
     }
 
