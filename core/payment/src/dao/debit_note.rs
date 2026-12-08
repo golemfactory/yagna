@@ -1,5 +1,6 @@
 use crate::dao::{
-    activity, debit_note_event, invoice, spend_from_allocation, sync_notifs, SpendFromAllocationArgs,
+    activity, debit_note_event, invoice, spend_from_allocation, sync_notifs,
+    SpendFromAllocationArgs,
 };
 use crate::error::{DbError, DbResult};
 use crate::models::debit_note::{DebitNoteForApi, ReadObj, WriteObj};
@@ -184,8 +185,11 @@ impl DebitNoteDao<'_> {
     pub async fn insert_received(&self, debit_note: DebitNote) -> DbResult<()> {
         check_amount_not_negative(&debit_note.total_amount_due)?;
         do_with_transaction(self.pool, "debit_note_dao_insert_received", move |conn| {
-            if invoice::exists_for_agreement(&debit_note.agreement_id, debit_note.recipient_id, conn)?
-            {
+            if invoice::exists_for_agreement(
+                &debit_note.agreement_id,
+                debit_note.recipient_id,
+                conn,
+            )? {
                 return Ok(());
             }
 
@@ -341,7 +345,8 @@ impl DebitNoteDao<'_> {
     /// Returns whether an acceptance was recorded. An existing acceptance or a
     /// final invoice for the agreement makes a late acceptance a no-op.
     pub async fn accept(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
-        self.accept_with_expenditure(debit_note_id, owner_id, None).await
+        self.accept_with_expenditure(debit_note_id, owner_id, None)
+            .await
     }
 
     pub(crate) async fn accept_with_expenditure(
@@ -415,34 +420,42 @@ impl DebitNoteDao<'_> {
     }
 
     /// Returns whether the note was accepted and requeues any pending confirmation.
-    pub async fn requeue_acceptance(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<bool> {
-        do_with_transaction(self.pool, "debit_note_dao_requeue_acceptance", move |conn| {
-            let (status, pending, agreement_id, peer_id) = query!()
-                .filter(dsl::id.eq(&debit_note_id))
-                .filter(dsl::owner_id.eq(owner_id))
-                .select((
-                    dsl::status,
-                    dsl::send_accept,
-                    activity_dsl::agreement_id,
-                    agreement_dsl::peer_id,
-                ))
-                .first::<(String, bool, String, NodeId)>(conn)?;
-            if invoice::exists_for_agreement(&agreement_id, owner_id, conn)? {
-                return Ok(true);
-            }
+    pub async fn requeue_acceptance(
+        &self,
+        debit_note_id: String,
+        owner_id: NodeId,
+    ) -> DbResult<bool> {
+        do_with_transaction(
+            self.pool,
+            "debit_note_dao_requeue_acceptance",
+            move |conn| {
+                let (status, pending, agreement_id, peer_id) = query!()
+                    .filter(dsl::id.eq(&debit_note_id))
+                    .filter(dsl::owner_id.eq(owner_id))
+                    .select((
+                        dsl::status,
+                        dsl::send_accept,
+                        activity_dsl::agreement_id,
+                        agreement_dsl::peer_id,
+                    ))
+                    .first::<(String, bool, String, NodeId)>(conn)?;
+                if invoice::exists_for_agreement(&agreement_id, owner_id, conn)? {
+                    return Ok(true);
+                }
 
-            if pending {
-                sync_notifs::retry(peer_id, conn)?;
-                return Ok(true);
-            }
-            Ok(status == DocumentStatus::Accepted.to_string()
-                || debit_note_event::exists(
-                    &debit_note_id,
-                    owner_id,
-                    &DebitNoteEventType::DebitNoteAcceptedEvent,
-                    conn,
-                )?)
-        })
+                if pending {
+                    sync_notifs::retry(peer_id, conn)?;
+                    return Ok(true);
+                }
+                Ok(status == DocumentStatus::Accepted.to_string()
+                    || debit_note_event::exists(
+                        &debit_note_id,
+                        owner_id,
+                        &DebitNoteEventType::DebitNoteAcceptedEvent,
+                        conn,
+                    )?)
+            },
+        )
         .await
     }
 

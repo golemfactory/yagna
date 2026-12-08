@@ -258,11 +258,9 @@ impl InvoiceDao<'_> {
         agreement_id: String,
         owner_id: NodeId,
     ) -> DbResult<bool> {
-        readonly_transaction(
-            self.pool,
-            "invoice_dao_exists_for_agreement",
-            move |conn| exists_for_agreement(&agreement_id, owner_id, conn),
-        )
+        readonly_transaction(self.pool, "invoice_dao_exists_for_agreement", move |conn| {
+            exists_for_agreement(&agreement_id, owner_id, conn)
+        })
         .await
     }
 
@@ -374,7 +372,8 @@ impl InvoiceDao<'_> {
     /// Idempotent: returns `Ok(false)` without changing anything when the
     /// acceptance has already been recorded, `Ok(true)` otherwise.
     pub async fn accept(&self, invoice_id: String, owner_id: NodeId) -> DbResult<bool> {
-        self.accept_with_expenditure(invoice_id, owner_id, None).await
+        self.accept_with_expenditure(invoice_id, owner_id, None)
+            .await
     }
 
     pub(crate) async fn accept_with_expenditure(
@@ -721,10 +720,7 @@ mod tests {
         let invoice_id = invoice.invoice_id.clone();
         invoices.insert_received(invoice).await.unwrap();
 
-        assert!(invoices
-            .accept(invoice_id.clone(), owner)
-            .await
-            .unwrap());
+        assert!(invoices.accept(invoice_id.clone(), owner).await.unwrap());
         let queued = notifications.list().await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, peer);
@@ -742,7 +738,10 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(notifications.list().await.unwrap().len(), 1);
-        assert_eq!(invoices.unsent_accepted(owner, peer).await.unwrap().len(), 1);
+        assert_eq!(
+            invoices.unsent_accepted(owner, peer).await.unwrap().len(),
+            1
+        );
 
         assert!(!invoices.accept(invoice_id, owner).await.unwrap());
     }
