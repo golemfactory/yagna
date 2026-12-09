@@ -10,13 +10,16 @@ repository = "https://github.com/golemfactory/yagna"
 version = "0.18.2"
 
 [features]
-default = ['erc20-driver', 'gftp/bin', 'encryption-strict']
+default = ['erc20-driver', 'gftp/bin', 'encryption-strict', 'mimalloc']
 dashboard = ['rust-embed', 'mime_guess']
 dummy-driver = ['ya-dummy-driver']
 erc20-driver = ['ya-erc20-driver']
 require-consent = ['ya-utils-consent/require-consent']
 static-openssl = ["openssl/vendored", "openssl-probe"]
 tos = []
+# Use mimalloc as the global allocator of the `yagna` binary (faster than musl's malloc
+# under multi-threaded load). Disable with `--no-default-features` for allocator debugging.
+mimalloc = ['dep:mimalloc']
 system-test = [
   'ya-exe-unit/system-test',
   'ya-payment/system-test',
@@ -39,6 +42,7 @@ path = "core/serv/src/main.rs"
 
 [dependencies]
 ya-compile-time-utils.workspace = true
+mimalloc = { version = "0.1", optional = true }
 ya-activity.workspace = true
 ya-core-model.workspace = true
 ya-dummy-driver = { workspace = true, optional = true }
