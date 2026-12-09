@@ -78,13 +78,6 @@ struct SendInvoice {
 #[rtype(result = "Result<()>")]
 pub struct WaitForInvoiceDelivery;
 
-/// Message sent when invoice is accepted.
-#[derive(Message, Clone)]
-#[rtype(result = "Result<()>")]
-struct InvoiceAccepted {
-    pub invoice_id: String,
-}
-
 /// Message sent when invoice is settled (fully paid).
 #[derive(Message, Clone)]
 #[rtype(result = "Result<()>")]
@@ -149,7 +142,6 @@ pub struct Payments {
     context: Arc<ProviderCtx>,
     agreements: HashMap<String, AgreementPayment>,
 
-    invoices_to_pay: Vec<Invoice>,
     earnings: BigDecimal,
 
     pending_invoice_deliveries: HashSet<String>,
@@ -179,7 +171,6 @@ impl Payments {
         Payments {
             agreements: HashMap::new(),
             context: Arc::new(provider_ctx),
-            invoices_to_pay: vec![],
             earnings: BigDecimal::zero(),
             pending_invoice_deliveries: HashSet::new(),
             invoice_delivery_sender,
@@ -349,7 +340,6 @@ async fn check_invoice_events(provider_ctx: Arc<ProviderCtx>, payments_addr: Add
             match event.event_type {
                 InvoiceEventType::InvoiceAcceptedEvent => {
                     log::info!("Invoice [{}] accepted by requestor.", invoice_id);
-                    payments_addr.do_send(InvoiceAccepted { invoice_id })
                 }
                 InvoiceEventType::InvoiceSettledEvent => {
                     log::info!("Invoice [{}] settled by requestor.", invoice_id);
@@ -964,26 +954,6 @@ impl Handler<AgreementBroken> for Payments {
     }
 }
 
-impl Handler<InvoiceAccepted> for Payments {
-    type Result = ActorResponse<Self, Result<(), Error>>;
-
-    fn handle(&mut self, msg: InvoiceAccepted, _ctx: &mut Context<Self>) -> Self::Result {
-        let provider_ctx = self.context.clone();
-
-        let future = async move { provider_ctx.payment_api.get_invoice(&msg.invoice_id).await }
-            .into_actor(self)
-            .map(|result, myself, _ctx| match result {
-                Ok(invoice) => {
-                    myself.invoices_to_pay.push(invoice);
-                    Ok(())
-                }
-                Err(e) => Err(anyhow!("Cannot get invoice: {}", e)),
-            });
-
-        ActorResponse::r#async(future)
-    }
-}
-
 impl Handler<InvoiceSettled> for Payments {
     type Result = ActorResponse<Self, Result<(), Error>>;
 
@@ -1001,9 +971,6 @@ impl Handler<InvoiceSettled> for Payments {
                         invoice.amount
                     );
                     myself.agreements.remove(&invoice.agreement_id);
-                    myself
-                        .invoices_to_pay
-                        .retain(|x| x.invoice_id != invoice.invoice_id);
                     myself.earnings += invoice.amount;
                     log::info!("Current earnings: {}", myself.earnings);
                     Ok(())

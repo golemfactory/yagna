@@ -158,22 +158,45 @@ pub fn increase_amount_paid(
         .set(dsl::total_amount_paid.eq(&total_amount_paid))
         .execute(conn)?;
 
-    //extract invoice for this activity
+    settle_paid_invoice(agreement_id, owner_id, conn)
+}
+
+/// Marks the agreement's invoice as `Settled` when the amount already paid for
+/// the agreement covers it.
+///
+/// An invoice is settled when it is paid, whether or not it has been accepted:
+/// acceptance is tracked separately by `InvoiceAcceptedEvent`. An invoice that
+/// has not been sent yet (`Issued`) is skipped, because the provider uses that
+/// status to know which invoices still have to be delivered; it is settled by
+/// [`crate::dao::InvoiceDao::mark_received`] once delivered.
+///
+/// Idempotent: an already settled invoice is not touched again.
+pub fn settle_paid_invoice(
+    agreement_id: &String,
+    owner_id: NodeId,
+    conn: &mut ConnType,
+) -> DbResult<()> {
+    let total_amount_paid: BigDecimalField = dsl::pay_agreement
+        .find((agreement_id, owner_id))
+        .select(dsl::total_amount_paid)
+        .first(conn)?;
+
+    //extract invoice for this agreement
     //check if the total amount paid is equal to the total amount due
     //we cannot do that in sql due to lack of decimal support in sqlite
-    let invoice_query: Option<(String, String, Role)> = invoice_dsl::pay_invoice
+    let invoice_query: Option<(String, String)> = invoice_dsl::pay_invoice
         .filter(invoice_dsl::agreement_id.eq(agreement_id))
         .filter(invoice_dsl::owner_id.eq(owner_id))
         .filter(invoice_dsl::status.ne_all(vec![
+            DocumentStatus::Issued.to_string(),
             DocumentStatus::Cancelled.to_string(),
             DocumentStatus::Settled.to_string(),
         ]))
-        //.filter(invoice_dsl::amount.le(&total_amount_paid))
-        .select((invoice_dsl::id, invoice_dsl::amount, invoice_dsl::role))
+        .select((invoice_dsl::id, invoice_dsl::amount))
         .first(conn)
         .optional()?;
 
-    if let Some((invoice_id, amount, role)) = invoice_query {
+    if let Some((invoice_id, amount)) = invoice_query {
         let invoice_amount = BigDecimal::from_str(&amount)
             .map_err(|e| DbError::Query(format!("Failed to parse amount from invoice: {}", e)))?;
 

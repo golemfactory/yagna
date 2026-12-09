@@ -203,6 +203,13 @@ async fn send_sync_notifs_for_peer(
         }
 
         let (msg, msg_with_bytes) = payment_sync(db, owner, peer).await?;
+        if msg.payments.is_empty()
+            && msg.invoice_accepts.is_empty()
+            && msg.invoice_rejects.is_empty()
+            && msg.debit_note_accepts.is_empty()
+        {
+            continue;
+        }
 
         log::debug!("Sending PaymentSync as [{owner}] to [{peer}].");
         let mut result = ya_net::from(owner)
@@ -242,7 +249,7 @@ async fn send_sync_notifs_for_peer(
     }
 
     if all_delivered {
-        dao.drop(peer).await?;
+        dao.drop_before(peer, cutoff.naive_utc()).await?;
     }
 
     Ok(())

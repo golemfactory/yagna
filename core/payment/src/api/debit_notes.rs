@@ -304,7 +304,6 @@ async fn accept_debit_note(
     counter!("payment.debit_notes.requestor.accepted.call", 1);
 
     let dao: DebitNoteDao = db.as_dao();
-    let sync_dao: SyncNotifsDao = db.as_dao();
 
     log::trace!("Querying DB for Debit Note [{}]", debit_note_id);
     let debit_note: DebitNote = match dao.get(debit_note_id.clone(), Some(node_id)).await {
@@ -320,12 +319,32 @@ async fn accept_debit_note(
         return response::bad_request(&"Invalid amount accepted");
     }
 
+    match db
+        .as_dao::<InvoiceDao>()
+        .exists_for_agreement(debit_note.agreement_id.clone(), node_id)
+        .await
+    {
+        Ok(true) => return response::ok(Null),
+        Ok(false) => (),
+        Err(e) => return response::server_error(&e),
+    }
+
     match debit_note.status {
         DocumentStatus::Received => (),
         DocumentStatus::Rejected => (),
         DocumentStatus::Failed => (),
-        DocumentStatus::Accepted => return response::ok(Null),
-        DocumentStatus::Settled => return response::ok(Null),
+        // A debit note paid before it was accepted is already `Settled`, but its
+        // acceptance still has to be recorded and delivered to the provider.
+        DocumentStatus::Accepted | DocumentStatus::Settled => {
+            match dao.requeue_acceptance(debit_note_id.clone(), node_id).await {
+                Ok(true) => {
+                    SYNC_NOTIFS_NOTIFY.notify_one();
+                    return response::ok(Null);
+                }
+                Ok(false) => (),
+                Err(e) => return response::server_error(&e),
+            }
+        }
         DocumentStatus::Issued => return response::server_error(&"Illegal status: issued"),
         DocumentStatus::Cancelled => return response::bad_request(&"Debit note cancelled"),
     }
@@ -345,112 +364,74 @@ async fn accept_debit_note(
         Ok(None) => return response::server_error(&format!("Activity {} not found", activity_id)),
         Err(e) => return response::server_error(&e),
     };
-    //check if invoice exists and accepted for this activity
-    match db
-        .as_dao::<InvoiceDao>()
-        .get_by_agreement(activity.agreement_id.clone(), node_id)
-        .await
-    {
-        Ok(Some(invoice)) => match invoice.status {
-            DocumentStatus::Issued => {
-                log::error!(
-                    "Wrong status [{}] for invoice [{}] for Activity [{}] and agreement [{}]",
-                    invoice.status,
-                    invoice.invoice_id,
-                    activity_id,
-                    activity.agreement_id
-                );
-                return response::server_error(&"Wrong status for invoice");
-            }
-            DocumentStatus::Received => {
-                log::warn!("Received debit note [{}] for freshly received invoice [{}] for Activity [{}] and agreement [{}]",
-                        debit_note_id,
-                        invoice.invoice_id,
-                        activity_id,
-                        activity.agreement_id
-                    );
-            }
-            DocumentStatus::Accepted
-            | DocumentStatus::Rejected
-            | DocumentStatus::Failed
-            | DocumentStatus::Settled
-            | DocumentStatus::Cancelled => {
-                log::info!("Received debit note [{}] for already existing invoice [{}] with status {} for Activity [{}] and agreement [{}]",
-                        debit_note_id,
-                        invoice.invoice_id,
-                        invoice.status,
-                        activity_id,
-                        activity.agreement_id
-                    );
-                return response::ok(Null);
-            }
-        },
-        Ok(None) => {
-            //no problem, ignore
-        }
-        Err(e) => return response::server_error(&e),
-    };
     let amount_to_pay = &debit_note.total_amount_due - &activity.total_amount_accepted.0;
 
-    log::trace!(
-        "Querying DB for Allocation [{}] for Debit Note [{}]",
-        allocation_id,
-        debit_note_id
-    );
-    let allocation = match db
-        .as_dao::<AllocationDao>()
-        .get(allocation_id.clone(), node_id)
-        .await
-    {
-        Ok(AllocationStatus::Active(allocation)) => allocation,
-        Ok(AllocationStatus::Gone) => {
-            return response::gone(&format!(
-                "Allocation {} has been already released",
-                allocation_id
-            ))
-        }
-        Ok(AllocationStatus::NotFound) => {
-            return response::bad_request(&format!("Allocation {} not found", allocation_id))
-        }
-        Err(e) => return response::server_error(&e),
-    };
-
-    // See the equivalent check in `api/invoices.rs`: accepting with an allocation on a
-    // different platform than the agreement's strands the obligation permanently, as
-    // the activity's scheduled amount advances while no expenditure on the batch's
-    // platform can cover it.
-    if allocation.payment_platform != debit_note.payment_platform {
-        let msg = format!(
-            "Allocation {} is on payment platform {}, but debit note {} is on {}",
-            allocation_id, allocation.payment_platform, debit_note_id, debit_note.payment_platform
-        );
-        log::warn!("{}", msg);
-        return response::bad_request(&msg);
-    }
-
-    if amount_to_pay > allocation.remaining_amount {
-        let msg = format!(
-            "Not enough funds. Allocated: {} Needed: {}",
-            allocation.remaining_amount, amount_to_pay
-        );
-        return response::bad_request(&msg);
-    }
-
+    // The allocation is only needed to fund an expenditure. A document that is already
+    // covered (e.g. `Settled` before it was accepted) or has nothing left to pay must be
+    // acceptable even when its allocation has since been released.
     if amount_to_pay > 0 {
-        match db
+        log::trace!(
+            "Querying DB for Allocation [{}] for Debit Note [{}]",
+            allocation_id,
+            debit_note_id
+        );
+        let allocation = match db
             .as_dao::<AllocationDao>()
-            .spend_from_allocation_transaction(SpendFromAllocationArgs {
-                owner_id: node_id,
-                allocation_id: allocation_id.clone(),
-                agreement_id: activity.agreement_id.clone(),
-                activity_id: Some(activity.id.clone()),
-                amount: amount_to_pay.clone(),
-            })
+            .get(allocation_id.clone(), node_id)
             .await
         {
-            Ok(_) => (),
+            Ok(AllocationStatus::Active(allocation)) => allocation,
+            Ok(AllocationStatus::Gone) => {
+                return response::gone(&format!(
+                    "Allocation {} has been already released",
+                    allocation_id
+                ))
+            }
+            Ok(AllocationStatus::NotFound) => {
+                return response::bad_request(&format!("Allocation {} not found", allocation_id))
+            }
             Err(e) => return response::server_error(&e),
+        };
+
+        // See the equivalent check in `api/invoices.rs`: accepting with an allocation on a
+        // different platform than the agreement's strands the obligation permanently, as
+        // the activity's scheduled amount advances while no expenditure on the batch's
+        // platform can cover it.
+        if allocation.payment_platform != debit_note.payment_platform {
+            let msg = format!(
+                "Allocation {} is on payment platform {}, but debit note {} is on {}",
+                allocation_id,
+                allocation.payment_platform,
+                debit_note_id,
+                debit_note.payment_platform
+            );
+            log::warn!("{}", msg);
+            return response::bad_request(&msg);
         }
+
+        if amount_to_pay > allocation.remaining_amount {
+            let msg = format!(
+                "Not enough funds. Allocated: {} Needed: {}",
+                allocation.remaining_amount, amount_to_pay
+            );
+            return response::bad_request(&msg);
+        }
+    }
+
+    let expenditure = (amount_to_pay > 0).then_some(SpendFromAllocationArgs {
+        owner_id: node_id,
+        allocation_id,
+        agreement_id: activity.agreement_id,
+        activity_id: Some(activity.id),
+        amount: amount_to_pay,
+    });
+    match dao
+        .accept_with_expenditure(debit_note_id.clone(), node_id, expenditure)
+        .await
+    {
+        Ok(true) => SYNC_NOTIFS_NOTIFY.notify_one(),
+        Ok(false) => return response::ok(Null),
+        Err(e) => return response::server_error(&e),
     }
 
     let timeout = query.timeout.unwrap_or(params::DEFAULT_ACK_TIMEOUT);
@@ -458,11 +439,6 @@ async fn accept_debit_note(
         let issuer_id = debit_note.issuer_id;
         let accept_msg = AcceptDebitNote::new(debit_note_id.clone(), acceptance, issuer_id);
         match async move {
-            // Mark the debit note as accepted in DB
-            log::trace!("Accepting DebitNote [{}] in DB", debit_note_id);
-            dao.accept(debit_note_id.clone(), node_id).await?;
-            log::trace!("DebitNote accepted successfully for [{}]", debit_note_id);
-
             log::debug!(
                 "Sending AcceptDebitNote [{}] to [{}]",
                 debit_note_id,
@@ -475,13 +451,11 @@ async fn accept_debit_note(
                 .await;
 
             if let Ok(response) = send_result {
+                response?;
                 log::debug!("AcceptDebitNote delivered");
                 dao.mark_accept_sent(debit_note_id.clone(), node_id).await?;
-                response?;
             } else {
                 log::debug!("AcceptDebitNote not delivered");
-                sync_dao.upsert(issuer_id).await?;
-                SYNC_NOTIFS_NOTIFY.notify_one();
             }
 
             Ok(())
@@ -602,5 +576,43 @@ mod security_tests {
                 bigdecimal::BigDecimal::from(if accepted { 10 } else { 0 })
             );
         }
+    }
+
+    /// A document with nothing left to pay must be accepted without an active allocation,
+    /// e.g. when it was paid (and settled) before acceptance and the allocation was released.
+    #[actix_rt::test]
+    async fn acceptance_without_amount_to_pay_does_not_need_allocation() {
+        let _guard = crate::test_support::BUS_LOCK.lock().await;
+        let _net = fixture::bind_acceptance_receiver();
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let mut document = fixture::debit_note(&agreement);
+        document.total_amount_due = 0.into();
+        db.as_dao::<DebitNoteDao>()
+            .insert_received(document.clone())
+            .await
+            .unwrap();
+        let response = accept_debit_note(
+            Data::new(db.clone()),
+            Data::new(PaymentApiState::default()),
+            Path::from(params::DebitNoteId {
+                debit_note_id: document.debit_note_id.clone(),
+            }),
+            Query(params::Timeout { timeout: Some(1.0) }),
+            Json(Acceptance {
+                total_amount_accepted: 0.into(),
+                allocation_id: "released-allocation".into(),
+            }),
+            Identity::admin(fixture::requestor()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // `accept` is a no-op once the acceptance has been recorded.
+        assert!(!db
+            .as_dao::<DebitNoteDao>()
+            .accept(document.debit_note_id, fixture::requestor())
+            .await
+            .unwrap());
     }
 }

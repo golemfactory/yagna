@@ -110,8 +110,7 @@ async fn test_payment_sync(ctx: &mut DroppableTestContext) -> anyhow::Result<()>
     assert_eq!(accept.acceptance.total_amount_accepted, invoice.amount);
 
     log::info!("================== Scenario 2 ==================");
-    log::info!("Scenario: DebitNote delayed acceptance");
-    log::info!("Scenario: Invoice delayed acceptance");
+    log::info!("Scenario: Delayed acceptance of a final invoice that supersedes a debit note");
     // Send Invoice to Requestor node.
     // Requestor attempt to accept Invoice but network is broken.
     // Acceptance will be sent later as payment sync.
@@ -186,15 +185,7 @@ async fn test_payment_sync(ctx: &mut DroppableTestContext) -> anyhow::Result<()>
             invoice.amount
         );
 
-        assert_eq!(sync.debit_note_accepts.len(), 1);
-        assert_eq!(
-            sync.debit_note_accepts[0].debit_note_id,
-            debit_note.debit_note_id
-        );
-        assert_eq!(
-            sync.debit_note_accepts[0].acceptance.total_amount_accepted,
-            debit_note.total_amount_due
-        );
+        assert!(sync.debit_note_accepts.is_empty());
         break;
     }
 
