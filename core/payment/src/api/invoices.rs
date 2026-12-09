@@ -476,52 +476,57 @@ async fn accept_invoice(
     }
     let amount_to_pay = &invoice.amount - &agreement.total_amount_accepted.0;
 
-    log::trace!(
-        "Querying DB for Allocation [{}] for Invoice [{}]",
-        allocation_id,
-        invoice_id
-    );
-    let allocation = match db
-        .as_dao::<AllocationDao>()
-        .get(allocation_id.clone(), node_id)
-        .await
-    {
-        Ok(AllocationStatus::Active(allocation)) => allocation,
-        Ok(AllocationStatus::Gone) => {
-            return response::gone(&format!(
-                "Allocation {} has been already released",
-                allocation_id
-            ))
-        }
-        Ok(AllocationStatus::NotFound) => {
-            return response::bad_request(&format!("Allocation {} not found", allocation_id))
-        }
-        Err(e) => return response::server_error(&e),
-    };
-
-    // The invoice's platform comes from the agreement; the allocation's is chosen by
-    // the caller. Accepting across a mismatch strands the obligation permanently:
-    // batch resolution advances the agreement's scheduled amount for the invoice, but
-    // looks for covering expenditures only among allocations on the batch's own
-    // platform, and the scheduled amount is never decreased. Reject before any state
-    // is written.
-    if allocation.payment_platform != invoice.payment_platform {
-        let msg = format!(
-            "Allocation {} is on payment platform {}, but invoice {} is on {}",
-            allocation_id, allocation.payment_platform, invoice_id, invoice.payment_platform
+    // The allocation is only needed to fund an expenditure. A document that is already
+    // covered (e.g. `Settled` before it was accepted) or has nothing left to pay must be
+    // acceptable even when its allocation has since been released.
+    if amount_to_pay > 0 {
+        log::trace!(
+            "Querying DB for Allocation [{}] for Invoice [{}]",
+            allocation_id,
+            invoice_id
         );
-        log::warn!("{}", msg);
-        return response::bad_request(&msg);
-    }
+        let allocation = match db
+            .as_dao::<AllocationDao>()
+            .get(allocation_id.clone(), node_id)
+            .await
+        {
+            Ok(AllocationStatus::Active(allocation)) => allocation,
+            Ok(AllocationStatus::Gone) => {
+                return response::gone(&format!(
+                    "Allocation {} has been already released",
+                    allocation_id
+                ))
+            }
+            Ok(AllocationStatus::NotFound) => {
+                return response::bad_request(&format!("Allocation {} not found", allocation_id))
+            }
+            Err(e) => return response::server_error(&e),
+        };
 
-    if amount_to_pay > allocation.remaining_amount {
-        let msg = format!(
-            "Not enough funds. Allocated: {} Needed: {}",
-            allocation.remaining_amount, amount_to_pay
-        );
+        // The invoice's platform comes from the agreement; the allocation's is chosen by
+        // the caller. Accepting across a mismatch strands the obligation permanently:
+        // batch resolution advances the agreement's scheduled amount for the invoice, but
+        // looks for covering expenditures only among allocations on the batch's own
+        // platform, and the scheduled amount is never decreased. Reject before any state
+        // is written.
+        if allocation.payment_platform != invoice.payment_platform {
+            let msg = format!(
+                "Allocation {} is on payment platform {}, but invoice {} is on {}",
+                allocation_id, allocation.payment_platform, invoice_id, invoice.payment_platform
+            );
+            log::warn!("{}", msg);
+            return response::bad_request(&msg);
+        }
 
-        counter!("payment.invoices.requestor.not-enough-funds", 1);
-        return response::bad_request(&msg);
+        if amount_to_pay > allocation.remaining_amount {
+            let msg = format!(
+                "Not enough funds. Allocated: {} Needed: {}",
+                allocation.remaining_amount, amount_to_pay
+            );
+
+            counter!("payment.invoices.requestor.not-enough-funds", 1);
+            return response::bad_request(&msg);
+        }
     }
 
     let expenditure = (amount_to_pay > 0).then(|| SpendFromAllocationArgs {
@@ -758,5 +763,43 @@ mod security_tests {
                 bigdecimal::BigDecimal::from(0)
             );
         }
+    }
+
+    /// A document with nothing left to pay must be accepted without an active allocation,
+    /// e.g. when it was covered by debit-note payments and the allocation was released.
+    #[actix_rt::test]
+    async fn acceptance_without_amount_to_pay_does_not_need_allocation() {
+        let _guard = crate::test_support::BUS_LOCK.lock().await;
+        let _net = fixture::bind_acceptance_receiver();
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let mut document = fixture::invoice(&agreement);
+        document.amount = 0.into();
+        db.as_dao::<InvoiceDao>()
+            .insert_received(document.clone())
+            .await
+            .unwrap();
+        let response = accept_invoice(
+            Data::new(db.clone()),
+            Data::new(PaymentApiState::default()),
+            Path::from(params::InvoiceId {
+                invoice_id: document.invoice_id.clone(),
+            }),
+            Query(params::Timeout { timeout: Some(1.0) }),
+            Json(Acceptance {
+                total_amount_accepted: 0.into(),
+                allocation_id: "released-allocation".into(),
+            }),
+            Identity::admin(fixture::requestor()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // `accept` is a no-op once the acceptance has been recorded.
+        assert!(!db
+            .as_dao::<InvoiceDao>()
+            .accept(document.invoice_id, fixture::requestor())
+            .await
+            .unwrap());
     }
 }
