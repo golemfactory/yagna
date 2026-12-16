@@ -92,7 +92,10 @@ mod tests {
 
     #[test]
     fn reset_clears_stale_request() {
-        let dir = tempdir::TempDir::new("shutdown-status").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("shutdown-status")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join(SHUTDOWN_STATUS_JSON);
 
         ShutdownStatus {
@@ -111,7 +114,10 @@ mod tests {
 
     #[test]
     fn monitor_observes_request_made_during_startup() {
-        let dir = tempdir::TempDir::new("shutdown-status").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("shutdown-status")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join(SHUTDOWN_STATUS_JSON);
         ShutdownStatus {
             graceful_shutdown_requested: true,

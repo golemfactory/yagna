@@ -555,7 +555,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn hash_mismatch_is_not_published_and_removes_partial() {
-        let dir = tempdir::TempDir::new("corrupted-partial").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("corrupted-partial")
+            .tempdir()
+            .unwrap();
         let partial = dir.path().join("partial");
         let final_path = dir.path().join("final");
         tokio::fs::write(&partial, b"corrupted").await.unwrap();
@@ -571,7 +574,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn concurrent_publications_converge_on_verified_entry() {
-        let dir = tempdir::TempDir::new("concurrent-publication").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("concurrent-publication")
+            .tempdir()
+            .unwrap();
         let first = dir.path().join("first");
         let second = dir.path().join("second");
         let final_path = dir.path().join("final");
@@ -595,7 +601,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn trusted_cache_hit_is_metadata_only_and_does_not_recompute_hash() {
-        let dir = tempdir::TempDir::new("trusted-cache-hit").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("trusted-cache-hit")
+            .tempdir()
+            .unwrap();
         let final_path = dir.path().join("final");
         // These contents intentionally do not match any expected digest. A trusted namespace hit
         // is decided only by entry existence; the full-file verifier is reserved for candidates

@@ -24,7 +24,7 @@ thiserror = "1.0.10"
 
 [dev-dependencies]
 anyhow = "1.0.31"
-tempdir = "0.3.7"
+tempfile = "3"
 shlex = "1.1.0"
 
 [lints]

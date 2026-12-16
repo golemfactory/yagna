@@ -320,7 +320,10 @@ mod tests {
 
     #[test]
     fn legacy_entries_are_outside_the_trusted_namespace() {
-        let root = tempdir::TempDir::new("transfer-cache-namespace").unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("transfer-cache-namespace")
+            .tempdir()
+            .unwrap();
         let cache = Cache::new(root.path().to_path_buf());
         let raw_hash = "11".repeat(32);
         let cache_path =
@@ -336,7 +339,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn same_key_lock_serializes_callers_without_truncating_partial() {
-        let root = tempdir::TempDir::new("transfer-cache-lock").unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("transfer-cache-lock")
+            .tempdir()
+            .unwrap();
         let cache = Cache::new(root.path().to_path_buf());
         let cache_path = Cache::name(&transfer_url(
             "https://example.com/image.gvmi",

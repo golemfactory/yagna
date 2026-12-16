@@ -132,7 +132,7 @@ mod tests {
 
     #[tokio::test]
     async fn vacuum_dir() -> anyhow::Result<()> {
-        let temp_dir = tempdir::TempDir::new("vacuum")?;
+        let temp_dir = tempfile::Builder::new().prefix("vacuum").tempdir()?;
         let temp_path = temp_dir.path();
 
         touch_db(temp_path, "test")?;
@@ -143,7 +143,7 @@ mod tests {
 
     #[tokio::test]
     async fn vacuum_locked_dir() -> anyhow::Result<()> {
-        let temp_dir = tempdir::TempDir::new("vacuum")?;
+        let temp_dir = tempfile::Builder::new().prefix("vacuum").tempdir()?;
         let temp_path = temp_dir.path();
 
         touch_db(temp_path, "test")?;
@@ -156,7 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn vacuum_locked_dir_forced() -> anyhow::Result<()> {
-        let temp_dir = tempdir::TempDir::new("vacuum")?;
+        let temp_dir = tempfile::Builder::new().prefix("vacuum").tempdir()?;
         let temp_path = temp_dir.path();
 
         touch_db(temp_path, "test")?;
@@ -169,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn vacuum_when() -> anyhow::Result<()> {
-        let temp_dir = tempdir::TempDir::new("vacuum")?;
+        let temp_dir = tempfile::Builder::new().prefix("vacuum").tempdir()?;
         let temp_path = temp_dir.path();
 
         touch_db(temp_path, "test")?;

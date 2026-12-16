@@ -3,7 +3,7 @@
 use assert_cmd::Command;
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-use tempdir::TempDir;
+use tempfile::TempDir;
 use test_case::test_case;
 
 #[test]
@@ -165,7 +165,10 @@ fn whitelist_list(data_dir: &str) -> Value {
 }
 
 fn prepare_data_dir() -> TempDir {
-    TempDir::new("whitelist-cli-test-data-dir").unwrap()
+    tempfile::Builder::new()
+        .prefix("whitelist-cli-test-data-dir")
+        .tempdir()
+        .unwrap()
 }
 
 fn data_dir_args(data_dir: &str) -> [String; 2] {
