@@ -196,6 +196,7 @@ impl DebitNoteDao<'_> {
             let (previous_debit_note_id, debit_nonce) = match dsl::pay_debit_note
                 .select((dsl::id, dsl::debit_nonce))
                 .filter(dsl::activity_id.eq(&debit_note.activity_id))
+                .filter(dsl::owner_id.eq(debit_note.recipient_id))
                 .order_by(dsl::debit_nonce.desc())
                 .first::<(String, i32)>(conn)
                 .optional()?
@@ -444,7 +445,7 @@ impl DebitNoteDao<'_> {
                 }
 
                 if pending {
-                    sync_notifs::retry(peer_id, conn)?;
+                    sync_notifs::upsert(peer_id, conn)?;
                     return Ok(true);
                 }
                 Ok(status == DocumentStatus::Accepted.to_string()
@@ -459,58 +460,50 @@ impl DebitNoteDao<'_> {
         .await
     }
 
-    /// Mark the debit-note as synchronized with the other side.
-    ///
-    /// Automatically marks all previous debit notes as accept-sent if that's not already the case.
-    ///
-    /// Err(_) is only produced by DB issues.
-    pub async fn mark_accept_sent(
-        &self,
-        mut debit_note_id: String,
-        owner_id: NodeId,
-    ) -> DbResult<()> {
-        do_with_transaction(self.pool, "debit_note_mark_accept_sent", move |conn| loop {
-            // Mark debit note as accept-sent
-            let n = diesel::update(
-                dsl::pay_debit_note
-                    .filter(dsl::id.eq(debit_note_id.clone()))
-                    .filter(dsl::owner_id.eq(owner_id))
-                    .filter(dsl::send_accept.eq(true)),
-            )
-            .set(dsl::send_accept.eq(false))
-            .execute(conn)
-            .map_err(DbError::from)?;
-
-            // Debit note was already marked as accept-sent
-            if n == 0 {
-                break Ok(());
-            }
-
-            // Get id of previous debit note
-            let previous = dsl::pay_debit_note
-                .select(dsl::previous_debit_note_id)
-                .filter(dsl::id.eq(debit_note_id))
+    /// A delivered acceptance covers earlier pending notes for this activity,
+    /// even if some intermediate notes were never accepted. A late reply must
+    /// leave newer heartbeats pending, including those with the same amount.
+    pub async fn mark_accept_sent(&self, debit_note_id: String, owner_id: NodeId) -> DbResult<()> {
+        do_with_transaction(self.pool, "debit_note_mark_accept_sent", move |conn| {
+            let (activity, nonce, amount): (String, i32, BigDecimalField) = dsl::pay_debit_note
+                .find((debit_note_id, owner_id))
+                .select((dsl::activity_id, dsl::debit_nonce, dsl::total_amount_due))
+                .first(conn)?;
+            // Read only pending confirmations. A nonce range in SQL can make
+            // SQLite scan the whole activity history instead of the send queue.
+            // Nonces reflect receipt order, so also check the decimal amount.
+            let covered: Vec<String> = dsl::pay_debit_note
                 .filter(dsl::owner_id.eq(owner_id))
-                .load::<Option<String>>(conn)?;
-
-            // Continue with the previous debit-note
-            if let Some(Some(id)) = previous.first() {
-                debit_note_id = id.into();
-            } else {
-                break Ok(());
+                .filter(dsl::activity_id.eq(activity))
+                .filter(dsl::send_accept.eq(true))
+                .select((dsl::id, dsl::debit_nonce, dsl::total_amount_due))
+                .load::<(String, i32, BigDecimalField)>(conn)?
+                .into_iter()
+                .filter_map(|(id, n, due)| (n <= nonce && due <= amount).then_some(id))
+                .collect();
+            for ids in covered.chunks(500) {
+                diesel::update(
+                    dsl::pay_debit_note
+                        .filter(dsl::owner_id.eq(owner_id))
+                        .filter(dsl::id.eq_any(ids)),
+                )
+                .set(dsl::send_accept.eq(false))
+                .execute(conn)?;
             }
+            Ok(())
         })
         .await
     }
 
-    /// Lists debit notes with send_accept
+    /// Send only the latest cumulative acceptance per activity. Preserve a
+    /// higher amount if notes arrived out of order.
     pub async fn unsent_accepted(
         &self,
         owner_id: NodeId,
         peer_id: NodeId,
     ) -> DbResult<Vec<DebitNote>> {
         readonly_transaction(self.pool, "debit_note_unsent_accepted", move |conn| {
-            let read: Vec<ReadObj> = query!()
+            let mut read: Vec<ReadObj> = query!()
                 .filter(dsl::owner_id.eq(owner_id))
                 .filter(dsl::send_accept.eq(true))
                 // A debit note paid before it was accepted is `Settled`, but its acceptance
@@ -525,8 +518,12 @@ impl DebitNoteDao<'_> {
                         .filter(invoice_dsl::owner_id.eq(dsl::owner_id)),
                 )))
                 .filter(agreement_dsl::peer_id.eq(peer_id))
-                .order_by(dsl::timestamp.desc())
+                .order_by((dsl::activity_id.asc(), dsl::debit_nonce.desc()))
                 .load(conn)?;
+            read.dedup_by(|older, newer| {
+                older.activity_id == newer.activity_id
+                    && older.total_amount_due <= newer.total_amount_due
+            });
             let mut debit_notes = Vec::new();
             for obj in read {
                 debit_notes.push(obj.try_into()?);
@@ -595,6 +592,35 @@ mod tests {
     use crate::test_support as fixture;
     use chrono::Utc;
     use ya_client_model::payment::NewInvoice;
+
+    #[actix_rt::test]
+    async fn a_lower_amount_received_out_of_order_cannot_clear_a_higher_acceptance() {
+        let db = fixture::database();
+        let agreement = fixture::agreement();
+        let owner = fixture::requestor();
+        let peer = fixture::provider();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        let notes: DebitNoteDao = db.as_dao();
+        let higher = fixture::debit_note(&agreement);
+        let mut lower = fixture::debit_note(&agreement);
+        lower.total_amount_due = 9.into();
+        for note in [&higher, &lower] {
+            notes.insert_received(note.clone()).await.unwrap();
+            assert!(notes
+                .accept(note.debit_note_id.clone(), owner)
+                .await
+                .unwrap());
+        }
+
+        assert_eq!(notes.unsent_accepted(owner, peer).await.unwrap().len(), 2);
+        notes
+            .mark_accept_sent(lower.debit_note_id, owner)
+            .await
+            .unwrap();
+        let pending = notes.unsent_accepted(owner, peer).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].debit_note_id, higher.debit_note_id);
+    }
 
     #[actix_rt::test]
     async fn final_invoice_supersedes_late_debit_note_acceptance() {

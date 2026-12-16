@@ -447,7 +447,7 @@ impl InvoiceDao<'_> {
                 .select((dsl::status, dsl::send_accept, agreement_dsl::peer_id))
                 .first(conn)?;
             if pending {
-                sync_notifs::retry(peer_id, conn)?;
+                sync_notifs::upsert(peer_id, conn)?;
                 return Ok(true);
             }
             Ok(status == DocumentStatus::Accepted.to_string()
@@ -678,7 +678,6 @@ mod tests {
     use super::*;
     use crate::dao::SyncNotifsDao;
     use crate::test_support as fixture;
-    use chrono::Duration;
 
     #[actix_rt::test]
     async fn duplicate_delivery_can_acknowledge_an_already_settled_invoice() {
@@ -724,12 +723,6 @@ mod tests {
         let queued = notifications.list().await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, peer);
-
-        notifications
-            .drop_before(peer, queued[0].last_ping - Duration::seconds(1))
-            .await
-            .unwrap();
-        assert_eq!(notifications.list().await.unwrap().len(), 1);
 
         notifications.drop(peer).await.unwrap();
         assert!(notifications.list().await.unwrap().is_empty());

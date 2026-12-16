@@ -23,7 +23,8 @@ use ya_std_utils::LogErr;
 use ya_utils_actix::actix_handler::ResultTypeGetter;
 use ya_utils_actix::actix_signal::{SignalSlot, Subscribe};
 use ya_utils_actix::deadline_checker::{
-    DeadlineChecker, DeadlineElapsed, StopTracking, StopTrackingCategory, TrackDeadline,
+    DeadlineChecker, DeadlineElapsed, StopTracking, StopTrackingCategory, StopTrackingThrough,
+    TrackDeadline, TrackDeadlineInSequence,
 };
 use ya_utils_actix::{actix_signal_handler, forward_actix_handler};
 
@@ -248,12 +249,17 @@ async fn send_debit_note(
         .accept_timeout
         .map(|timeout| Utc::now() + timeout)
     {
+        // Even a note with unchanged cost needs a fresh acknowledgement. A later
+        // acceptance covers earlier notes of this activity, including lost replies.
         provider_context
             .debit_checker
-            .send(TrackDeadline {
-                category: debit_note.agreement_id.clone(),
-                deadline,
-                id: note_accept_id(&debit_note.debit_note_id),
+            .send(TrackDeadlineInSequence {
+                sequence: debit_note.activity_id.clone(),
+                entry: TrackDeadline {
+                    category: debit_note.agreement_id.clone(),
+                    deadline,
+                    id: note_accept_id(&debit_note.debit_note_id),
+                },
             })
             .await?;
     }
@@ -399,9 +405,8 @@ async fn handle_debit_note_event(
     match &event.event_type {
         DebitNoteEventType::DebitNoteAcceptedEvent => provider_ctx
             .debit_checker
-            .send(StopTracking {
+            .send(StopTrackingThrough {
                 id: note_accept_id(&event.debit_note_id),
-                category: None,
             })
             .await
             .map(|_| log::debug!("DebitNote [{}] accepted.", event.debit_note_id))
