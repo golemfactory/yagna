@@ -390,10 +390,10 @@ fn create_dest_file(file_path: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempdir::TempDir;
+    use tempfile::TempDir;
 
     fn test_file(bytes: &[u8]) -> (TempDir, Arc<FileDesc>) {
-        let dir = TempDir::new("gftp").unwrap();
+        let dir = tempfile::Builder::new().prefix("gftp").tempdir().unwrap();
         let path = dir.path().join("file.bin");
         fs::write(&path, bytes).unwrap();
 

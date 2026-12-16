@@ -344,7 +344,9 @@ impl TransferProvider<TransferData, Error> for ContainerTransferProvider {
 
             spawn_local(async move {
                 let fut = async move {
-                    let staging = tempdir::TempDir::new("container-transfer-source")?;
+                    let staging = tempfile::Builder::new()
+                        .prefix("container-transfer-source")
+                        .tempdir()?;
                     let staging_dir =
                         cap_fs::open_ambient_dir(staging.path(), ambient_authority())?;
                     tokio::task::spawn_blocking(move || copy_cap_tree(&source_dir, &staging_dir))
@@ -420,7 +422,9 @@ impl TransferProvider<TransferData, Error> for ContainerTransferProvider {
 
             spawn_local(async move {
                 let fut = async move {
-                    let staging = tempdir::TempDir::new("container-transfer-destination")?;
+                    let staging = tempfile::Builder::new()
+                        .prefix("container-transfer-destination")
+                        .tempdir()?;
                     let format = ArchiveFormat::try_from(&args)?;
                     let (evt_tx, mut evt_rx) = futures::channel::mpsc::channel(1);
                     spawn_local(async move {
@@ -670,7 +674,9 @@ mod test {
     fn rejects_symlinks_for_files_and_directories() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
-        let temp = tempdir::TempDir::new("container-symlink-test")?;
+        let temp = tempfile::Builder::new()
+            .prefix("container-symlink-test")
+            .tempdir()?;
         let work_dir = temp.path().join("work");
         let volume_dir = work_dir.join("vol-1");
         let outside_dir = temp.path().join("outside");
@@ -705,7 +711,9 @@ mod test {
 
         let source_dir = provider.resolve_location("/input")?;
         let source_dir = provider.open_source_dir(&source_dir)?;
-        let staging = tempdir::TempDir::new("container-symlink-staging")?;
+        let staging = tempfile::Builder::new()
+            .prefix("container-symlink-staging")
+            .tempdir()?;
         let staging_dir = cap_fs::open_ambient_dir(staging.path(), ambient_authority())?;
         assert!(copy_cap_tree(&source_dir, &staging_dir).is_err());
 
@@ -726,7 +734,9 @@ mod test {
     fn volume_root_symlink_is_not_followed() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
-        let temp = tempdir::TempDir::new("volume-root-escape")?;
+        let temp = tempfile::Builder::new()
+            .prefix("volume-root-escape")
+            .tempdir()?;
         let work_dir = temp.path().join("work");
         let outside = temp.path().join("outside");
         std::fs::create_dir_all(&work_dir)?;
@@ -769,7 +779,9 @@ mod test {
     fn volume_name_intermediate_components_are_not_followed() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
-        let temp = tempdir::TempDir::new("volume-intermediate")?;
+        let temp = tempfile::Builder::new()
+            .prefix("volume-intermediate")
+            .tempdir()?;
         let work_dir = temp.path().join("work");
         std::fs::create_dir_all(work_dir.join("real/inner"))?;
         symlink("real", work_dir.join("linked"))?;
@@ -789,7 +801,9 @@ mod test {
     /// `cap_fs::create_dir` alone is `mkdir`, not `mkdir -p`.
     #[test]
     fn nested_volume_name_creates_intermediate_dirs() -> anyhow::Result<()> {
-        let temp = tempdir::TempDir::new("volume-nested-create")?;
+        let temp = tempfile::Builder::new()
+            .prefix("volume-nested-create")
+            .tempdir()?;
         let work_dir = temp.path().join("work");
         std::fs::create_dir_all(&work_dir)?;
 

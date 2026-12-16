@@ -123,10 +123,10 @@ fn acceptance(offer: ProposalView) -> anyhow::Result<NegotiationResult> {
 mod tests {
     use super::*;
     use structopt::StructOpt;
-    use tempdir::TempDir;
+    use tempfile::TempDir;
 
     fn build_policy<S: AsRef<str>>(args: S) -> (ManifestSignature, TempDir) {
-        let tempdir = TempDir::new("test_dir").unwrap();
+        let tempdir = tempfile::Builder::new().prefix("test_dir").tempdir().unwrap();
         let rules_file = tempdir.path().join("rules.json");
         let whitelist_file = tempdir.path().join("whitelist.json");
         let cert_dir = tempdir.path().join("cert_dir");

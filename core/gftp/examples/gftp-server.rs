@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
         ));
     }
 
-    let tmp_dir = tempdir::TempDir::new("gftp-server")?;
+    let tmp_dir = tempfile::Builder::new().prefix("gftp-server").tempdir()?;
     let published_hash = hash_file(&args.share)?;
 
     log::info!("spawning server");
