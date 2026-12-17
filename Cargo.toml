@@ -17,8 +17,8 @@ erc20-driver = ['ya-erc20-driver']
 require-consent = ['ya-utils-consent/require-consent']
 static-openssl = ["openssl/vendored", "openssl-probe"]
 tos = []
-# Use mimalloc as the global allocator of the `yagna` binary (faster than musl's malloc
-# under multi-threaded load). Disable with `--no-default-features` for allocator debugging.
+# To use the system allocator for yagna while keeping the other defaults, run
+# cargo build --bin yagna --no-default-features --features erc20-driver,gftp/bin,encryption-strict
 mimalloc = ['dep:mimalloc']
 system-test = [
   'ya-exe-unit/system-test',
