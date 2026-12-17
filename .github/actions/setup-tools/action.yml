@@ -19,6 +19,8 @@ runs:
         version: 2026.7.5
         install_args: ${{ inputs.tools }}
         working_directory: ${{ inputs.working-directory }}
+        # vcpkg runs compiler detection in a clean environment where shims cannot find mise.
+        add_shims_to_path: ${{ runner.os != 'Windows' }}
         cache: true
         cache_key_prefix: yagna-mise-v1
 
