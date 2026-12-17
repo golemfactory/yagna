@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use std::sync::Arc;
 use std::{collections::HashSet, time::Duration};
 use tokio::sync::Notify;
@@ -180,12 +180,7 @@ async fn mark_all_sent(db: &DbExecutor, owner_id: NodeId, msg: PaymentSync) -> a
     Ok(())
 }
 
-async fn send_sync_notifs_for_peer(
-    peer: NodeId,
-    db: &DbExecutor,
-    config: &Config,
-    cutoff: &DateTime<Utc>,
-) -> anyhow::Result<()> {
+async fn send_sync_notifs_for_peer(peer: NodeId, db: &DbExecutor) -> anyhow::Result<()> {
     log::debug!("Processing PaymentSync for peer [{peer}].");
 
     let dao: SyncNotifsDao = db.as_dao();
@@ -195,6 +190,8 @@ async fn send_sync_notifs_for_peer(
         .call(ya_core_model::identity::List {})
         .await??;
 
+    let started = Utc::now().naive_utc();
+    dao.begin_attempt(peer, started).await?;
     for identity in identities {
         let owner = identity.node_id;
         if identity.is_locked {
@@ -203,6 +200,13 @@ async fn send_sync_notifs_for_peer(
         }
 
         let (msg, msg_with_bytes) = payment_sync(db, owner, peer).await?;
+        if msg.payments.is_empty()
+            && msg.invoice_accepts.is_empty()
+            && msg.invoice_rejects.is_empty()
+            && msg.debit_note_accepts.is_empty()
+        {
+            continue;
+        }
 
         log::debug!("Sending PaymentSync as [{owner}] to [{peer}].");
         let mut result = ya_net::from(owner)
@@ -237,12 +241,11 @@ async fn send_sync_notifs_for_peer(
                 Ok(Ok(_)) => unreachable!(),
             };
             log::debug!("Couldn't deliver PaymentSync to [{peer}] as [{owner}]: {err}");
-            dao.increment_retry(peer, cutoff.naive_utc()).await?;
         }
     }
 
     if all_delivered {
-        dao.drop(peer).await?;
+        dao.finish_attempt(peer, started).await?;
     }
 
     Ok(())
@@ -275,23 +278,23 @@ async fn send_sync_notifs(db: &DbExecutor, config: &Config) -> anyhow::Result<Op
         .collect::<Vec<_>>();
 
     for peer in peers_to_notify {
-        send_sync_notifs_for_peer(peer, db, config, &cutoff).await?;
+        send_sync_notifs_for_peer(peer, db).await?;
     }
 
     // Next sleep duration is calculated after all events were updated to pick up entries
     // that were not delivered in current run.
+    let now = Utc::now();
     let next_sleep_duration = dao
         .list()
         .await?
         .iter()
+        .filter(|entry| entry.retries <= backoff_config.max_retries as i32)
         .map(|entry| {
             let next_deadline = entry.last_ping + exp_backoff(entry.retries as _);
             next_deadline.and_utc()
         })
-        .filter(|deadline| deadline > &cutoff)
         .min()
-        .map(|ts| ts - cutoff)
-        .and_then(|dur| dur.to_std().ok());
+        .map(|ts| (ts - now).to_std().unwrap_or_default());
 
     Ok(next_sleep_duration)
 }
@@ -378,4 +381,99 @@ pub fn send_sync_requests(db: DbExecutor) {
             log::debug!("Failed to send PaymentSyncRequest: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dao::{ActivityDao, AgreementDao};
+    use crate::test_support as fixture;
+    use chrono::Duration as TimeDelta;
+    use ya_persistence::types::Role;
+
+    #[actix_rt::test]
+    async fn sync_preserves_new_heartbeats_during_delivery() -> anyhow::Result<()> {
+        let db = fixture::database();
+        let owner = fixture::requestor();
+        let peer = fixture::provider();
+        let agreement = fixture::agreement();
+        fixture::seed_activity(&db, &agreement, Role::Requestor).await;
+        db.as_dao::<ActivityDao>()
+            .create_if_not_exists(
+                "other".into(),
+                owner,
+                Role::Requestor,
+                agreement.agreement_id.clone(),
+            )
+            .await?;
+        let notes: DebitNoteDao = db.as_dao();
+        let queue: SyncNotifsDao = db.as_dao();
+
+        let mut first = fixture::debit_note(&agreement);
+        first.total_amount_due = 9.into();
+        notes.insert_received(first.clone()).await?;
+        assert!(notes.accept(first.debit_note_id, owner).await?);
+        let queued = queue.list().await?[0].last_ping;
+
+        // Skip a note before accepting a higher cumulative amount.
+        notes
+            .insert_received(fixture::debit_note(&agreement))
+            .await?;
+        let latest = fixture::debit_note(&agreement);
+        notes.insert_received(latest.clone()).await?;
+        assert!(notes.accept(latest.debit_note_id.clone(), owner).await?);
+        let mut other = fixture::debit_note(&agreement);
+        other.activity_id = "other".into();
+        notes.insert_received(other.clone()).await?;
+        assert!(notes.accept(other.debit_note_id.clone(), owner).await?);
+        assert_eq!(queue.list().await?[0].last_ping, queued);
+
+        let started = queued + TimeDelta::seconds(30);
+        queue.begin_attempt(peer, started).await?;
+        let (msg, with_bytes) = payment_sync(&db, owner, peer).await?;
+        assert_eq!(msg.debit_note_accepts, with_bytes.debit_note_accepts);
+        let ids: HashSet<_> = msg
+            .debit_note_accepts
+            .iter()
+            .map(|a| a.debit_note_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            HashSet::from([latest.debit_note_id, other.debit_note_id])
+        );
+
+        // A fresh heartbeat arrives while the previous batch is in flight.
+        let next = fixture::debit_note(&agreement);
+        notes.insert_received(next.clone()).await?;
+        assert!(notes.accept(next.debit_note_id.clone(), owner).await?);
+        mark_all_sent(&db, owner, msg).await?;
+        queue.finish_attempt(peer, started).await?;
+        let pending = queue.list().await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].retries, 0);
+        assert_eq!(pending[0].last_ping, started);
+
+        let second = started + TimeDelta::seconds(30);
+        queue.begin_attempt(peer, second).await?;
+        queue.finish_attempt(peer, started).await?;
+        assert_eq!(queue.list().await?[0].retries, 1);
+        let (msg, _) = payment_sync(&db, owner, peer).await?;
+        assert_eq!(msg.debit_note_accepts.len(), 1);
+        assert_eq!(msg.debit_note_accepts[0].debit_note_id, next.debit_note_id);
+        mark_all_sent(&db, owner, msg).await?;
+        queue.finish_attempt(peer, second).await?;
+        assert!(queue.list().await?.is_empty());
+        assert!(notes.unsent_accepted(owner, peer).await?.is_empty());
+
+        let totals = db
+            .as_dao::<AgreementDao>()
+            .get(agreement.agreement_id, owner)
+            .await?
+            .unwrap();
+        assert_eq!(
+            totals.total_amount_accepted.0,
+            bigdecimal::BigDecimal::from(20)
+        );
+        Ok(())
+    }
 }

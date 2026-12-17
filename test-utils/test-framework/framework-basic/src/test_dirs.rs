@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use tempdir::TempDir;
+use tempfile::TempDir;
 use test_binary::TestBinary;
 
 pub mod macros {
@@ -28,7 +28,9 @@ pub mod macros {
 
 pub fn temp_dir_(base_dir: &str, prefix: &str) -> anyhow::Result<TempDir> {
     fs::create_dir_all(base_dir)?;
-    let dir = TempDir::new_in(base_dir, prefix)?;
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(base_dir)?;
     let temp_dir = dir.path();
     fs::create_dir_all(temp_dir)?;
 

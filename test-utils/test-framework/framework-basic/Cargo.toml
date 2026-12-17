@@ -51,7 +51,7 @@ secp256k1 = { version = "0.27.0" }
 serde = "1.0.104"
 sha2 = "0.8.1"
 sha3 = "0.8.2"
-tempdir = "0.3.7"
+tempfile = "3"
 test-binary = { version = "3.0", git = "https://github.com/golemfactory/test-binary.git" }
 test-context = "0.1.4"
 thiserror = "1.0.11"

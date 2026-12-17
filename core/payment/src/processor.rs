@@ -1501,6 +1501,11 @@ mod security_tests {
                 )
                 .await
                 .unwrap();
+            // Debit notes are settled only once delivered to the requestor.
+            db.as_dao::<DebitNoteDao>()
+                .mark_received(note_id.clone(), provider())
+                .await
+                .unwrap();
             let processor =
                 PaymentProcessor::new(db.clone(), AllocationReleaseTasks::new_for_mocks_only());
             processor.registry.write().await.platforms.insert(
@@ -1556,7 +1561,7 @@ mod security_tests {
                 if accepted {
                     DocumentStatus::Settled
                 } else {
-                    DocumentStatus::Issued
+                    DocumentStatus::Received
                 }
             );
             let count = db

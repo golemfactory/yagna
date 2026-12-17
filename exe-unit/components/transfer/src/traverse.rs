@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn asterisk() -> anyhow::Result<()> {
-        let dir = tempdir::TempDir::new("test-glob")?;
+        let dir = tempfile::Builder::new().prefix("test-glob").tempdir()?;
         create_files(dir.path());
 
         let items_count = Builder::new()
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn all() -> anyhow::Result<()> {
-        let dir = tempdir::TempDir::new("test-glob")?;
+        let dir = tempfile::Builder::new().prefix("test-glob").tempdir()?;
         create_files(dir.path());
 
         let items_count = Builder::new().build().traverse(dir.path())?.count();
@@ -293,7 +293,10 @@ mod tests {
 
     #[test]
     fn include() -> anyhow::Result<()> {
-        let dir = tempdir::TempDir::new("test-glob").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("test-glob")
+            .tempdir()
+            .unwrap();
         create_files(dir.path());
 
         let names = Builder::new()
@@ -314,7 +317,10 @@ mod tests {
 
     #[test]
     fn exclude() -> anyhow::Result<()> {
-        let dir = tempdir::TempDir::new("test-glob").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("test-glob")
+            .tempdir()
+            .unwrap();
         create_files(dir.path());
 
         let names = Builder::new()
@@ -333,7 +339,10 @@ mod tests {
 
     #[test]
     fn depth() -> anyhow::Result<()> {
-        let dir = tempdir::TempDir::new("test-glob").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("test-glob")
+            .tempdir()
+            .unwrap();
         create_files(dir.path());
 
         let entries_count = Builder::new()

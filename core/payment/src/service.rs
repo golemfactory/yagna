@@ -1032,7 +1032,8 @@ mod public {
 
         match debit_note.status {
             DocumentStatus::Accepted => return Ok(Ack {}),
-            DocumentStatus::Settled => return Ok(Ack {}),
+            // A `Settled` debit note may have been paid before it was accepted;
+            // `accept` records the acceptance once and is a no-op afterwards.
             DocumentStatus::Cancelled => {
                 return Err(AcceptRejectError::BadRequest(
                     "Cannot accept cancelled debit note".to_owned(),
@@ -1042,7 +1043,8 @@ mod public {
         }
 
         match dao.accept(debit_note_id.clone(), node_id).await {
-            Ok(_) => {
+            Ok(false) => Ok(Ack {}),
+            Ok(true) => {
                 log::info!("Node [{sender_id}] accepted DebitNote [{debit_note_id}].");
                 counter!("payment.debit_notes.provider.accepted", 1);
                 Ok(Ack {})
@@ -1206,7 +1208,8 @@ mod public {
 
         match invoice.status {
             DocumentStatus::Accepted => return Ok(Ack {}),
-            DocumentStatus::Settled => return Ok(Ack {}),
+            // A `Settled` invoice may have been paid before it was accepted;
+            // `accept` records the acceptance once and is a no-op afterwards.
             DocumentStatus::Cancelled => {
                 return Err(AcceptRejectError::BadRequest(
                     "Cannot accept cancelled invoice".to_owned(),
@@ -1216,7 +1219,8 @@ mod public {
         }
 
         match dao.accept(invoice_id.clone(), owner_id).await {
-            Ok(_) => {
+            Ok(false) => Ok(Ack {}),
+            Ok(true) => {
                 log::info!(
                     "Node [{}] accepted invoice [{}] for Agreement [{}].",
                     sender_id,

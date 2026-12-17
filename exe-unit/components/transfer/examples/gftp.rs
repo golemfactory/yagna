@@ -7,7 +7,6 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
-use tempdir::TempDir;
 use url::Url;
 use ya_transfer::error::Error;
 use ya_transfer::{
@@ -102,7 +101,10 @@ async fn main() -> Result<(), Error> {
     );
     env_logger::init();
 
-    let temp_dir = TempDir::new("transfer").unwrap();
+    let temp_dir = tempfile::Builder::new()
+        .prefix("transfer")
+        .tempdir()
+        .unwrap();
     let chunk_size = 4096_usize;
     let chunk_count = 25600_usize;
 

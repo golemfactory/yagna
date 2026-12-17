@@ -187,7 +187,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn verifies_complete_file_contents() {
-        let dir = tempdir::TempDir::new("verify-file-hash").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("verify-file-hash")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("image.gvmi");
         let expected = b"expected image contents";
         tokio::fs::write(&path, expected).await.unwrap();

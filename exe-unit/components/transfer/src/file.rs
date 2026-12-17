@@ -307,7 +307,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn existing_partial_initializes_restart_resume_offset() {
-        let dir = tempdir::TempDir::new("file-resume-offset").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("file-resume-offset")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("image.partial");
         tokio::fs::write(&path, b"existing partial").await.unwrap();
         let url = Url::from_file_path(&path).unwrap();
@@ -321,7 +324,10 @@ mod tests {
 
     #[actix_rt::test]
     async fn zero_offset_destination_truncates_existing_partial() {
-        let dir = tempdir::TempDir::new("file-restart-zero").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("file-restart-zero")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("image.partial");
         tokio::fs::write(&path, b"old partial contents")
             .await

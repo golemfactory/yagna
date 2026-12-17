@@ -1,0 +1,2 @@
+DROP INDEX pay_invoice_event_owner_timestamp_idx;
+DROP INDEX pay_debit_note_event_owner_timestamp_idx;

@@ -5,7 +5,7 @@ use assert_cmd::Command;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::{collections::HashSet, iter::FromIterator, path::PathBuf, str::from_utf8};
-use tempdir::TempDir;
+use tempfile::TempDir;
 use test_case::test_case;
 
 use crate::utils::rules::cli::{
@@ -316,11 +316,17 @@ fn removing_cert_should_also_remove_its_rule(rule: &str, cert: &str) {
 }
 
 fn prepare_test_dir() -> TempDir {
-    TempDir::new("rule-cli-test-data-dir").unwrap()
+    tempfile::Builder::new()
+        .prefix("rule-cli-test-data-dir")
+        .tempdir()
+        .unwrap()
 }
 
 fn prepare_test_dir_with_cert_resources() -> (TempDir, PathBuf) {
-    let test_dir = TempDir::new("rule-cli-test-data-dir").unwrap();
+    let test_dir = tempfile::Builder::new()
+        .prefix("rule-cli-test-data-dir")
+        .tempdir()
+        .unwrap();
 
     let cert_resources_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
 

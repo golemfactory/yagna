@@ -246,7 +246,7 @@ where
     let path_root = path_root.as_ref().to_owned();
     let path_items = path_iter.collect::<Vec<_>>();
 
-    let tmp_dir = match tempdir::TempDir::new("transfer-zip") {
+    let tmp_dir = match tempfile::Builder::new().prefix("transfer-zip").tempdir() {
         Ok(d) => d,
         Err(e) => return Box::pin(futures_stream_err(e).map(BytesResult::convert)),
     };
@@ -735,7 +735,9 @@ mod tests {
 
     #[actix_rt::test]
     async fn tar_gz_archive_emits_bytes() -> anyhow::Result<()> {
-        let temp = tempdir::TempDir::new("archive-stream-test")?;
+        let temp = tempfile::Builder::new()
+            .prefix("archive-stream-test")
+            .tempdir()?;
         let file = temp.path().join("file.txt");
         std::fs::write(&file, b"archive payload")?;
         let file = normalize_path(&file)?;
@@ -758,7 +760,9 @@ mod tests {
 
     #[actix_rt::test]
     async fn zip_archive_round_trips() -> anyhow::Result<()> {
-        let source = tempdir::TempDir::new("archive-zip-source-test")?;
+        let source = tempfile::Builder::new()
+            .prefix("archive-zip-source-test")
+            .tempdir()?;
         let file = source.path().join("file.txt");
         std::fs::write(&file, b"zip archive payload")?;
         let file = normalize_path(&file)?;
@@ -775,7 +779,9 @@ mod tests {
         .try_collect::<Vec<_>>()
         .await?;
 
-        let destination = tempdir::TempDir::new("archive-zip-destination-test")?;
+        let destination = tempfile::Builder::new()
+            .prefix("archive-zip-destination-test")
+            .tempdir()?;
         let stream = futures::stream::iter(chunks.into_iter().map(Ok::<_, io::Error>));
         let (extract_events, mut extract_event_rx) = mpsc::channel(2);
         tokio::task::spawn_local(async move { while extract_event_rx.next().await.is_some() {} });
@@ -805,7 +811,9 @@ mod tests {
         archive.extend_from_slice(&tar_header("smuggled.txt", 0, b'0'));
         archive.extend_from_slice(&[0; TAR_BLOCK_SIZE * 2]);
 
-        let temp = tempdir::TempDir::new("archive-pax-smuggling-test")?;
+        let temp = tempfile::Builder::new()
+            .prefix("archive-pax-smuggling-test")
+            .tempdir()?;
         let stream = futures::stream::iter(vec![Ok(Bytes::from(archive))]);
         let (events, mut event_rx) = mpsc::channel(4);
         tokio::task::spawn_local(async move { while event_rx.next().await.is_some() {} });
@@ -874,7 +882,9 @@ mod tests {
 
         let tarball = builder.into_inner().await?;
         let stream = futures::stream::iter(vec![Ok::<Bytes, io::Error>(Bytes::from(tarball))]);
-        let out = tempdir::TempDir::new("tar-compat-test")?;
+        let out = tempfile::Builder::new()
+            .prefix("tar-compat-test")
+            .tempdir()?;
         let (evt_tx, mut evt_rx) = mpsc::channel(1);
         tokio::task::spawn_local(async move { while evt_rx.next().await.is_some() {} });
 
