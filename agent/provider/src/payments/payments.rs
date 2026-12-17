@@ -23,7 +23,8 @@ use ya_std_utils::LogErr;
 use ya_utils_actix::actix_handler::ResultTypeGetter;
 use ya_utils_actix::actix_signal::{SignalSlot, Subscribe};
 use ya_utils_actix::deadline_checker::{
-    DeadlineChecker, DeadlineElapsed, StopTracking, StopTrackingCategory, TrackDeadline,
+    DeadlineChecker, DeadlineElapsed, StopTracking, StopTrackingCategory, StopTrackingThrough,
+    TrackDeadline, TrackDeadlineInSequence,
 };
 use ya_utils_actix::{actix_signal_handler, forward_actix_handler};
 
@@ -77,13 +78,6 @@ struct SendInvoice {
 #[derive(Message)]
 #[rtype(result = "Result<()>")]
 pub struct WaitForInvoiceDelivery;
-
-/// Message sent when invoice is accepted.
-#[derive(Message, Clone)]
-#[rtype(result = "Result<()>")]
-struct InvoiceAccepted {
-    pub invoice_id: String,
-}
 
 /// Message sent when invoice is settled (fully paid).
 #[derive(Message, Clone)]
@@ -149,7 +143,6 @@ pub struct Payments {
     context: Arc<ProviderCtx>,
     agreements: HashMap<String, AgreementPayment>,
 
-    invoices_to_pay: Vec<Invoice>,
     earnings: BigDecimal,
 
     pending_invoice_deliveries: HashSet<String>,
@@ -179,7 +172,6 @@ impl Payments {
         Payments {
             agreements: HashMap::new(),
             context: Arc::new(provider_ctx),
-            invoices_to_pay: vec![],
             earnings: BigDecimal::zero(),
             pending_invoice_deliveries: HashSet::new(),
             invoice_delivery_sender,
@@ -257,12 +249,17 @@ async fn send_debit_note(
         .accept_timeout
         .map(|timeout| Utc::now() + timeout)
     {
+        // Even a note with unchanged cost needs a fresh acknowledgement. A later
+        // acceptance covers earlier notes of this activity, including lost replies.
         provider_context
             .debit_checker
-            .send(TrackDeadline {
-                category: debit_note.agreement_id.clone(),
-                deadline,
-                id: note_accept_id(&debit_note.debit_note_id),
+            .send(TrackDeadlineInSequence {
+                sequence: debit_note.activity_id.clone(),
+                entry: TrackDeadline {
+                    category: debit_note.agreement_id.clone(),
+                    deadline,
+                    id: note_accept_id(&debit_note.debit_note_id),
+                },
             })
             .await?;
     }
@@ -349,7 +346,6 @@ async fn check_invoice_events(provider_ctx: Arc<ProviderCtx>, payments_addr: Add
             match event.event_type {
                 InvoiceEventType::InvoiceAcceptedEvent => {
                     log::info!("Invoice [{}] accepted by requestor.", invoice_id);
-                    payments_addr.do_send(InvoiceAccepted { invoice_id })
                 }
                 InvoiceEventType::InvoiceSettledEvent => {
                     log::info!("Invoice [{}] settled by requestor.", invoice_id);
@@ -409,9 +405,8 @@ async fn handle_debit_note_event(
     match &event.event_type {
         DebitNoteEventType::DebitNoteAcceptedEvent => provider_ctx
             .debit_checker
-            .send(StopTracking {
+            .send(StopTrackingThrough {
                 id: note_accept_id(&event.debit_note_id),
-                category: None,
             })
             .await
             .map(|_| log::debug!("DebitNote [{}] accepted.", event.debit_note_id))
@@ -964,26 +959,6 @@ impl Handler<AgreementBroken> for Payments {
     }
 }
 
-impl Handler<InvoiceAccepted> for Payments {
-    type Result = ActorResponse<Self, Result<(), Error>>;
-
-    fn handle(&mut self, msg: InvoiceAccepted, _ctx: &mut Context<Self>) -> Self::Result {
-        let provider_ctx = self.context.clone();
-
-        let future = async move { provider_ctx.payment_api.get_invoice(&msg.invoice_id).await }
-            .into_actor(self)
-            .map(|result, myself, _ctx| match result {
-                Ok(invoice) => {
-                    myself.invoices_to_pay.push(invoice);
-                    Ok(())
-                }
-                Err(e) => Err(anyhow!("Cannot get invoice: {}", e)),
-            });
-
-        ActorResponse::r#async(future)
-    }
-}
-
 impl Handler<InvoiceSettled> for Payments {
     type Result = ActorResponse<Self, Result<(), Error>>;
 
@@ -1001,9 +976,6 @@ impl Handler<InvoiceSettled> for Payments {
                         invoice.amount
                     );
                     myself.agreements.remove(&invoice.agreement_id);
-                    myself
-                        .invoices_to_pay
-                        .retain(|x| x.invoice_id != invoice.invoice_id);
                     myself.earnings += invoice.amount;
                     log::info!("Current earnings: {}", myself.earnings);
                     Ok(())

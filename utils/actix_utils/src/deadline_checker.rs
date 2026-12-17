@@ -29,6 +29,21 @@ pub struct TrackDeadline {
     pub id: String,
 }
 
+/// Deadlines in one sequence share a timeout, so their order is the send order.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct TrackDeadlineInSequence {
+    pub sequence: String,
+    pub entry: TrackDeadline,
+}
+
+/// Acknowledge a sequence through this entry, leaving later entries pending.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct StopTrackingThrough {
+    pub id: String,
+}
+
 #[derive(Message, Clone)]
 #[rtype(result = "()")]
 pub struct StopTracking {
@@ -46,6 +61,7 @@ pub struct StopTrackingCategory {
 struct DeadlineDesc {
     deadline: DateTime<Utc>,
     id: String,
+    sequence: Option<String>,
 }
 
 /// Checks if debit notes are accepted in time.
@@ -73,6 +89,42 @@ impl Default for DeadlineChecker {
 }
 
 impl DeadlineChecker {
+    fn track(&mut self, entry: TrackDeadline, sequence: Option<String>) {
+        let TrackDeadline {
+            category,
+            deadline,
+            id,
+        } = entry;
+        let deadlines = self.deadlines.entry(category).or_default();
+        // Keep insertion order even when several deadlines have the same timestamp.
+        let idx = deadlines.partition_point(|item| item.deadline <= deadline);
+        deadlines.insert(
+            idx,
+            DeadlineDesc {
+                deadline,
+                id,
+                sequence,
+            },
+        );
+    }
+
+    fn stop_tracking_through(&mut self, id: &str) -> bool {
+        for deadlines in self.deadlines.values_mut() {
+            let Some(idx) = deadlines.iter().position(|item| item.id == id) else {
+                continue;
+            };
+            let Some(sequence) = deadlines[idx].sequence.clone() else {
+                continue;
+            };
+            // Other sequences may be interleaved within the same category.
+            deadlines
+                .extract_if(..=idx, |item| item.sequence.as_ref() == Some(&sequence))
+                .for_each(drop);
+            return true;
+        }
+        false
+    }
+
     fn update_deadline(&mut self, ctx: &mut Context<Self>) -> anyhow::Result<()> {
         let top_deadline = self.top_deadline();
         if self.nearest_deadline != top_deadline {
@@ -122,11 +174,7 @@ impl DeadlineChecker {
             .deadlines
             .iter_mut()
             .flat_map(|(agreement_id, deadlines)| {
-                let idx =
-                    match deadlines.binary_search_by(|element| element.deadline.cmp(&timestamp)) {
-                        Ok(idx) => idx + 1,
-                        Err(idx) => idx,
-                    };
+                let idx = deadlines.partition_point(|item| item.deadline <= timestamp);
                 deadlines
                     .drain(0..idx)
                     .map(|desc| DeadlineElapsed {
@@ -173,23 +221,27 @@ impl Handler<TrackDeadline> for DeadlineChecker {
     type Result = ();
 
     fn handle(&mut self, msg: TrackDeadline, ctx: &mut Context<Self>) -> Self::Result {
-        let TrackDeadline {
-            category,
-            deadline,
-            id,
-        } = msg;
-        let deadlines = self.deadlines.entry(category).or_default();
-        let idx = match deadlines.binary_search_by(|element| element.deadline.cmp(&deadline)) {
-            // Element with this deadline existed. We add new element behind it (order shouldn't matter since timestamps
-            // are the same, but it's better to keep order of calls to `track_deadline` function).
-            Ok(idx) => idx + 1,
-            // Element doesn't exists. Index where it can be inserted is returned here.
-            Err(idx) => idx,
-        };
-
-        deadlines.insert(idx, DeadlineDesc { deadline, id });
-
+        self.track(msg, None);
         self.update_deadline(ctx).log_err().ok();
+    }
+}
+
+impl Handler<TrackDeadlineInSequence> for DeadlineChecker {
+    type Result = ();
+
+    fn handle(&mut self, msg: TrackDeadlineInSequence, ctx: &mut Context<Self>) {
+        self.track(msg.entry, Some(msg.sequence));
+        self.update_deadline(ctx).log_err().ok();
+    }
+}
+
+impl Handler<StopTrackingThrough> for DeadlineChecker {
+    type Result = ();
+
+    fn handle(&mut self, msg: StopTrackingThrough, ctx: &mut Context<Self>) {
+        if self.stop_tracking_through(&msg.id) {
+            self.update_deadline(ctx).log_err().ok();
+        }
     }
 }
 
@@ -202,7 +254,6 @@ impl Handler<StopTracking> for DeadlineChecker {
         // be so many Agreements at the same time, to make it worth.
         for deadlines in self.deadlines.values_mut() {
             if let Some(idx) = deadlines.iter().position(|element| element.id == msg.id) {
-                // Or we could remove all earlier entries??
                 deadlines.remove(idx);
                 any = true;
             }
@@ -262,6 +313,43 @@ pub async fn bind_deadline_reaction(
 mod test {
     use super::*;
     use crate::actix_signal::Subscribe;
+
+    #[test]
+    fn acceptance_covers_only_earlier_notes_of_the_same_activity() {
+        let mut checker = DeadlineChecker::default();
+        let now = Utc::now();
+        for (id, activity, seconds) in [
+            ("a1", "a", 1),
+            ("b1", "b", 2),
+            ("a2", "a", 3),
+            ("a3", "a", 4),
+            ("b2", "b", 4),
+            ("a4", "a", 4),
+        ] {
+            checker.track(
+                TrackDeadline {
+                    category: "agreement".into(),
+                    id: id.into(),
+                    deadline: now + Duration::seconds(seconds),
+                },
+                Some(activity.into()),
+            );
+        }
+
+        // Sending more notes does not extend the first unanswered deadline.
+        assert_eq!(checker.top_deadline(), now + Duration::seconds(1));
+        assert!(checker.stop_tracking_through("a3"));
+        assert!(!checker.stop_tracking_through("a1"));
+        assert!(!checker.stop_tracking_through("a3"));
+        assert_eq!(checker.top_deadline(), now + Duration::seconds(2));
+
+        // A late reply for b1 cannot acknowledge b2. Both streams still time out
+        // if the requestor goes silent, even when their deadlines coincide.
+        assert!(checker.stop_tracking_through("b1"));
+        let elapsed = checker.drain_elapsed(now + Duration::seconds(4));
+        let ids: Vec<_> = elapsed.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["b2", "a4"]);
+    }
 
     struct DeadlineReceiver {
         elapsed: Vec<DeadlineElapsed>,

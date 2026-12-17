@@ -101,7 +101,10 @@ async fn main() -> Result<(), Error> {
     );
     env_logger::init();
 
-    let temp_dir = tempfile::Builder::new().prefix("transfer").tempdir().unwrap();
+    let temp_dir = tempfile::Builder::new()
+        .prefix("transfer")
+        .tempdir()
+        .unwrap();
     let chunk_size = 4096_usize;
     let chunk_count = 25600_usize;
 
