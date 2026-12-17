@@ -81,15 +81,37 @@ pub fn increase_amount_paid(
     amount: &BigDecimalField,
     conn: &mut ConnType,
 ) -> DbResult<()> {
-    let (total_amount_paid, agreement_id, role): (BigDecimalField, String, Role) =
-        dsl::pay_activity
-            .find((activity_id, owner_id))
-            .select((dsl::total_amount_paid, dsl::agreement_id, dsl::role))
-            .first(conn)?;
+    let total_amount_paid: BigDecimalField = dsl::pay_activity
+        .find((activity_id, owner_id))
+        .select(dsl::total_amount_paid)
+        .first(conn)?;
     let total_amount_paid = &total_amount_paid + amount;
     diesel::update(dsl::pay_activity.find((activity_id, owner_id)))
         .set(dsl::total_amount_paid.eq(&total_amount_paid))
         .execute(conn)?;
+
+    settle_paid_debit_notes(activity_id, owner_id, conn)
+}
+
+/// Marks as `Settled` every debit note of the activity that is covered by the
+/// amount already paid for the activity.
+///
+/// A debit note is settled when it is paid, whether or not it has been accepted:
+/// acceptance is tracked separately by `DebitNoteAcceptedEvent`. Debit notes that
+/// have not been sent yet (`Issued`) are skipped, because the provider uses that
+/// status to know which debit notes still have to be delivered; they are settled
+/// by [`crate::dao::DebitNoteDao::mark_received`] once delivered.
+///
+/// Idempotent: already settled debit notes are not touched again.
+pub fn settle_paid_debit_notes(
+    activity_id: &String,
+    owner_id: NodeId,
+    conn: &mut ConnType,
+) -> DbResult<()> {
+    let total_amount_paid: BigDecimalField = dsl::pay_activity
+        .find((activity_id, owner_id))
+        .select(dsl::total_amount_paid)
+        .first(conn)?;
 
     //extract all debit notes for this activity
     //check if the total amount paid is equal to the total amount due
@@ -98,6 +120,7 @@ pub fn increase_amount_paid(
         .filter(debit_note_dsl::activity_id.eq(activity_id))
         .filter(debit_note_dsl::owner_id.eq(owner_id))
         .filter(debit_note_dsl::status.ne_all(vec![
+            DocumentStatus::Issued.to_string(),
             DocumentStatus::Cancelled.to_string(),
             DocumentStatus::Settled.to_string(),
         ]))

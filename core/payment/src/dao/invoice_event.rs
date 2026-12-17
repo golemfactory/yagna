@@ -27,6 +27,25 @@ pub fn create(
     Ok(())
 }
 
+/// Returns whether the document already has an event of the given type.
+///
+/// Events are unique per (document, event type, owner), so this is how
+/// state transitions recorded as events are made idempotent.
+pub fn exists(
+    invoice_id: &str,
+    owner_id: NodeId,
+    event_type: &InvoiceEventType,
+    conn: &mut ConnType,
+) -> DbResult<bool> {
+    let count: i64 = write_dsl::pay_invoice_event
+        .filter(write_dsl::invoice_id.eq(invoice_id))
+        .filter(write_dsl::owner_id.eq(owner_id))
+        .filter(write_dsl::event_type.eq(event_type.discriminant()))
+        .count()
+        .get_result(conn)?;
+    Ok(count > 0)
+}
+
 pub struct InvoiceEventDao<'c> {
     pool: &'c PoolType,
 }

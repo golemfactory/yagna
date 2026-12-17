@@ -28,7 +28,9 @@ pub mod macros {
 
 pub fn temp_dir_(base_dir: &str, prefix: &str) -> anyhow::Result<TempDir> {
     fs::create_dir_all(base_dir)?;
-    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(base_dir)?;
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(base_dir)?;
     let temp_dir = dir.path();
     fs::create_dir_all(temp_dir)?;
 

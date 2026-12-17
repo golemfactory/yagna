@@ -113,5 +113,4 @@ pub fn equivalent(read_invoice: &ReadObj, write_invoice: &WriteObj) -> bool {
         && read_invoice.owner_id == write_invoice.owner_id
         && read_invoice.payment_due_date == write_invoice.payment_due_date
         && read_invoice.role == write_invoice.role
-        && read_invoice.status == write_invoice.status
 }
