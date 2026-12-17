@@ -42,7 +42,7 @@ path = "core/serv/src/main.rs"
 
 [dependencies]
 ya-compile-time-utils.workspace = true
-mimalloc = { version = "0.1", optional = true }
+mimalloc = { git = "https://github.com/microsoft/mimalloc", rev = "d152301e379fd5040408a9a1f60b4b0db9811ab4", optional = true }
 ya-activity.workspace = true
 ya-core-model.workspace = true
 ya-dummy-driver = { workspace = true, optional = true }
