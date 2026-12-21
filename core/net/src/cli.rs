@@ -294,3 +294,21 @@ where
     }
     serde_json::Value::String(format!("{:.2}", value))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_details_are_opt_in_for_status_only() {
+        assert!(matches!(
+            NetCommand::from_iter_safe(["net", "status"]),
+            Ok(NetCommand::Status { details: false })
+        ));
+        assert!(matches!(
+            NetCommand::from_iter_safe(["net", "status", "--details"]),
+            Ok(NetCommand::Status { details: true })
+        ));
+        assert!(NetCommand::from_iter_safe(["net", "sessions", "--details"]).is_err());
+    }
+}

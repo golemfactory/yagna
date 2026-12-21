@@ -32,6 +32,23 @@ Set `YA_NET_IROH_ENABLED=false` before starting the daemon to skip this lookup.
 Use [`yagna net status --details`](iroh-cli.md) to inspect the selection.
 This stage neither connects to these relays nor advertises an Iroh endpoint.
 
+### Development relay check
+
+The opt-in `dev_relay_round_trip` test exercises the selected map with
+two disposable endpoints on a CI runner. Run it on CI with the command
+below. Regular unit tests use synthetic DNS records.
+
+```sh
+cargo test --locked -p ya-net --lib --features iroh,encryption-strict \
+  hybrid::iroh::tests::dev_relay_round_trip -- --exact --ignored
+```
+
+The probe requires the single expected development relay before binding.
+It disables direct IP paths and uses a separate `golem/relay-probe/1` ALPN.
+It checks both endpoint IDs, opens two bidirectional streams on one
+connection and completes the second exchange while the first is pending.
+It does not load a Golem key or send a GSB message.
+
 ## Decisions for review
 
 1. Enable Iroh by default in hybrid mode. Advertise a signed Iroh ticket
@@ -457,6 +474,11 @@ existing relay path operational at every stage and leave central mode intact.
   crates. Check Rustls provider selection under workspace feature unification.
   Declared minimum versions alone do not prove compatibility with the
   [Rust 1.97.0 toolchain](../../mise.toml).
+- The [HTTP certificate check](../../.github/scripts/check_reqwest_tls.py)
+  keeps the existing Reqwest 0.12 WebPKI requirement. Reqwest 0.13 uses
+  `rustls-no-provider` for the reviewed Iroh dependencies. They supply
+  their own Rustls configuration with embedded WebPKI roots. Inspect the
+  constructors again before allowing a different consumer or version.
 - Add explicit feature-on tests. The existing [CI workflow](../../.github/workflows/ci.yml)
   gates Windows, macOS and integration jobs separately. All-feature Clippy
   does not run the optional transport tests. Require actual Linux, Windows
