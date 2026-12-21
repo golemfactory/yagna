@@ -1,0 +1,179 @@
+name: Iroh branch integration on GitHub-hosted Linux
+
+on:
+  push:
+    branches: [feat/iroh-relay-discovery]
+    paths: ['.github/workflows/iroh-integration.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build binaries (x86-64)
+    env:
+      RUSTFLAGS: '-C opt-level=z -C target-cpu=x86-64 -C debuginfo=1'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: dd40b5727e94f26ef9c4c36d9446b31a1d1185b7
+          fetch-depth: 0
+
+      - name: Musl
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install musl musl-tools
+          musl-gcc -v
+
+      - name: Install tools
+        uses: ./.github/actions/setup-tools
+        with:
+          tools: rust protoc
+
+      - name: Install Rust target
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Build binaries
+        run: |
+          cargo build --locked --features require-consent,static-openssl --target x86_64-unknown-linux-musl -p yagna -p ya-exe-unit -p gftp -p golemsp -p ya-provider -p erc20-processor
+
+      - name: Move target binaries
+        run: |
+          mkdir build
+          mv target/x86_64-unknown-linux-musl/debug/{yagna,ya-provider,exe-unit,golemsp,gftp,erc20-processor} build
+
+      - name: Strip binaries
+        run: |
+          strip -x build/*
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: yagna-binaries
+          path: build
+
+  multi-payment-test:
+    name: Multi-payment test
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: dd40b5727e94f26ef9c4c36d9446b31a1d1185b7
+
+      - name: Install tools
+        uses: ./.github/actions/setup-tools
+        with:
+          tools: python poetry
+
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: yagna-binaries
+          path: /tmp/yagna-build
+
+      - name: Install binaries
+        run: |
+          chmod +x /tmp/yagna-build/*
+          echo "/tmp/yagna-build" >> "$GITHUB_PATH"
+
+      - name: Check installed binaries
+        run: |
+          yagna --version
+          yagna consent allow-all
+          erc20-processor --version
+
+      - name: Run test
+        run: |
+          cd extra/payments/multi_test
+          python payment_test.py
+
+  integration-test-groups:
+    name: T
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        test_name:
+          - "test_custom_runtime_counter"
+          - "test_mid_agreement_payments"
+          - "test_deposit_agreement_payments"
+          - "test_payment_driver_list"
+          - "test_payment_release_allocations"
+          - "test_payment_validate_allocations"
+          - "test_zero_amount_invoice"
+          - "test_prov_debit_notes_accept_timeout"
+          - "test_prov_idle_agreement"
+          - "test_prov_idle_agreement_after_2_activities"
+          - "test_prov_timeout_unresponsive_requestor"
+          - "test_prov_multi_activity"
+          - "test_prov_recover_from_abandoned_task"
+          - "test_prov_renegotiate_proposal"
+          - "test_prov_single_simultaneous_activity"
+          - "test_e2e_rule_partner_outbound"
+          - "test_e2e_rule_partner_outbound_unrestricted"
+          - "test_e2e_vm"
+          - "test_e2e_x509_signature_outbound"
+          - "test_e2e_outbound_perf"
+          - "test_e2e_wasi"
+    defaults:
+      run:
+        working-directory: "./goth_tests"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: dd40b5727e94f26ef9c4c36d9446b31a1d1185b7
+
+      - name: Install tools
+        uses: ./.github/actions/setup-tools
+        with:
+          tools: python poetry
+
+      - name: Install dependencies
+        run: poetry install --no-root
+
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: yagna-binaries
+          path: /tmp/yagna-build
+
+      - name: Run test suite
+        id: poetry_test
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          poetry run pytest -svx . -k "${{ matrix.test_name }} and not ${{ matrix.test_name }}_" --config-override docker-compose.build-environment.binary-path=/tmp/yagna-build
+
+      - name: Check test result
+        if: ${{ steps.poetry_test.outcome != 'success' }}
+        run: |
+          echo "::warning::Test ${{ matrix.test_name }} failed"
+          exit 1
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: goth-logs-${{ matrix.test_name }}
+          path: goth_tests/logs
+
+  integration-test:
+    name: Integration Tests (hybrid-net)
+    runs-on: ubuntu-24.04
+    needs: [ integration-test-groups ]
+    steps:
+      - name: Check status
+        if: needs.integration-test-groups.result != 'success'
+        run: exit 1
