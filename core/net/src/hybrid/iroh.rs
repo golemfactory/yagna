@@ -140,6 +140,71 @@ impl RelayDiscovery {
 mod tests {
     use super::*;
 
+    // Keep the live relay out of the hermetic suite. This probe uses ephemeral
+    // Iroh IDs only. It never loads a Golem identity or publishes a ticket.
+    #[actix_web::test]
+    #[ignore = "requires the Golem development relay and external DNS"]
+    async fn dev_relay_round_trip() {
+        use ::iroh::{endpoint::presets, Endpoint};
+
+        const ALPN: &[u8] = b"golem/relay-probe/1";
+        let targets = timeout(
+            LOOKUP_TIMEOUT,
+            resolver::resolve_yagna_srv_targets(SRV_PREFIX),
+        )
+        .await
+        .expect("SRV lookup timed out")
+        .expect("SRV lookup failed");
+        let pool = RelayPool::from_targets(targets);
+        assert_eq!(pool.source, IrohRelaySource::GolemDns);
+        let expected: RelayUrl = "https://iroh.dev.golem.network/".parse().unwrap();
+        assert_eq!(pool.map.len(), 1);
+        assert!(pool.map.get(&expected).is_some());
+        let builder = || {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(pool.map.clone()))
+                .clear_ip_transports()
+                .alpns(vec![ALPN.to_vec()])
+        };
+        timeout(Duration::from_secs(45), async {
+            let server = builder().bind().await.unwrap();
+            let client = builder().bind().await.unwrap();
+            futures::join!(server.online(), client.online());
+            for endpoint in [&server, &client] {
+                let addr = endpoint.addr();
+                assert!(addr.ip_addrs().next().is_none());
+                assert!(addr.relay_urls().eq([&expected]));
+            }
+            let (outbound, inbound) = futures::join!(client.connect(server.addr(), ALPN), async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let outbound = outbound.unwrap();
+            assert_eq!(outbound.remote_id(), server.id());
+            assert_eq!(inbound.remote_id(), client.id());
+
+            // Hold the first reply until the second call has finished.
+            let (mut first, mut first_reply) = outbound.open_bi().await.unwrap();
+            first.write_all(b"first").await.unwrap();
+            first.finish().unwrap();
+            let (mut second, mut second_reply) = outbound.open_bi().await.unwrap();
+            second.write_all(b"second").await.unwrap();
+            second.finish().unwrap();
+            let (mut reply1, mut request1) = inbound.accept_bi().await.unwrap();
+            let (mut reply2, mut request2) = inbound.accept_bi().await.unwrap();
+            assert_eq!(request1.read_to_end(16).await.unwrap(), b"first");
+            assert_eq!(request2.read_to_end(16).await.unwrap(), b"second");
+            reply2.write_all(b"two").await.unwrap();
+            reply2.finish().unwrap();
+            assert_eq!(second_reply.read_to_end(16).await.unwrap(), b"two");
+            reply1.write_all(b"one").await.unwrap();
+            reply1.finish().unwrap();
+            assert_eq!(first_reply.read_to_end(16).await.unwrap(), b"one");
+            futures::join!(client.close(), server.close());
+        })
+        .await
+        .expect("relay-only QUIC round trip timed out");
+    }
+
     #[test]
     fn disabled_discovery_does_not_require_a_runtime() {
         let status = RelayDiscovery::start(false).status();
