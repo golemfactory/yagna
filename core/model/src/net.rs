@@ -163,6 +163,33 @@ pub mod local {
         type Error = StatusError;
     }
 
+    /// Local relay configuration, independent of endpoint connectivity and publication.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct IrohRelayStatus {}
+
+    impl RpcMessage for IrohRelayStatus {
+        const ID: &'static str = "IrohRelayStatus";
+        type Item = IrohRelayStatusResponse;
+        type Error = StatusError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohRelayStatusResponse {
+        pub relay_source: IrohRelaySource,
+        pub relay_urls: Vec<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum IrohRelaySource {
+        NotBuilt,
+        Disabled,
+        Pending,
+        GolemDns,
+        Public,
+    }
+
     #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
     #[serde(rename_all = "camelCase")]
     pub struct Sessions {}

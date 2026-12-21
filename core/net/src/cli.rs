@@ -18,7 +18,11 @@ use ya_service_bus::{typed as bus, RpcEndpoint};
 /// Network management
 pub enum NetCommand {
     /// Show network status
-    Status {},
+    Status {
+        /// Include the daemon's Iroh relay selection and configured HTTPS URLs.
+        #[structopt(long)]
+        details: bool,
+    },
     /// List network sessions
     Sessions {},
     /// List virtual sockets
@@ -51,10 +55,10 @@ impl NetCommand {
         let is_json = ctx.json_output;
 
         match self {
-            NetCommand::Status {} => {
+            NetCommand::Status { details } => {
                 let status = bus::service(model::BUS_ID).send(model::Status {}).await??;
 
-                CommandOutput::object(serde_json::json!({
+                let mut output = serde_json::json!({
                     "nodeId": status.node_id,
                     "listenAddress": status.listen_address,
                     "publicAddress": status.public_address,
@@ -67,7 +71,15 @@ impl NetCommand {
                         "inAvgKiBps": to_kib(status.metrics.rx_avg, is_json),
                         "inMib": to_mib(status.metrics.rx_total, is_json),
                     }
-                }))
+                });
+                if details {
+                    let relays = bus::service(model::BUS_ID)
+                        .send(model::IrohRelayStatus {})
+                        .await
+                        .context("Iroh relay details require a compatible Yagna daemon")??;
+                    output["iroh"] = serde_json::to_value(relays)?;
+                }
+                CommandOutput::object(output)
             }
             NetCommand::Sessions {} => {
                 let mut sessions: Vec<model::SessionResponse> = bus::service(model::BUS_ID)

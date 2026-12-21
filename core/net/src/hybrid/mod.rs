@@ -2,6 +2,8 @@ mod api;
 pub(crate) mod cli;
 mod codec;
 mod crypto;
+#[cfg(feature = "iroh")]
+mod iroh;
 mod rest_api;
 mod service;
 

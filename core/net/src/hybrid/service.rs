@@ -144,7 +144,13 @@ pub async fn start_network(
     let crypto = IdentityCryptoProvider::new(default_id);
     let client = build_client(config, crypto.clone()).await?;
 
-    super::cli::bind_service(client.clone());
+    #[cfg(feature = "iroh")]
+    let relays = super::iroh::RelayDiscovery::start(Config::iroh_enabled());
+    super::cli::bind_service(
+        client.clone(),
+        #[cfg(feature = "iroh")]
+        relays,
+    );
 
     let receiver = client.clone().forward_receiver().await.unwrap();
     let mut services: HashSet<_> = Default::default();

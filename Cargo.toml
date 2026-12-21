@@ -10,7 +10,7 @@ repository = "https://github.com/golemfactory/yagna"
 version = "0.18.2"
 
 [features]
-default = ['erc20-driver', 'gftp/bin', 'encryption-strict', 'mimalloc']
+default = ['erc20-driver', 'gftp/bin', 'encryption-strict', 'mimalloc', 'iroh']
 dashboard = ['rust-embed', 'mime_guess']
 dummy-driver = ['ya-dummy-driver']
 erc20-driver = ['ya-erc20-driver']
@@ -18,7 +18,7 @@ require-consent = ['ya-utils-consent/require-consent']
 static-openssl = ["openssl/vendored", "openssl-probe"]
 tos = []
 # To use the system allocator for yagna while keeping the other defaults, run
-# cargo build --bin yagna --no-default-features --features erc20-driver,gftp/bin,encryption-strict
+# cargo build --bin yagna --no-default-features --features erc20-driver,gftp/bin,encryption-strict,iroh
 mimalloc = ['dep:mimalloc']
 system-test = [
   'ya-exe-unit/system-test',

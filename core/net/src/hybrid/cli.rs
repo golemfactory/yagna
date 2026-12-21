@@ -18,7 +18,21 @@ use ya_service_bus::timeout::IntoTimeoutFuture;
 use ya_service_bus::typed::ServiceBinder;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
-pub(crate) fn bind_service(base_client: Client) {
+pub(super) fn bind_service(
+    base_client: Client,
+    #[cfg(feature = "iroh")] relays: super::iroh::RelayDiscovery,
+) {
+    let _ = bus::bind(model::BUS_ID, move |_: model::IrohRelayStatus| {
+        #[cfg(feature = "iroh")]
+        let status = relays.status();
+        #[cfg(not(feature = "iroh"))]
+        let status = model::IrohRelayStatusResponse {
+            relay_source: model::IrohRelaySource::NotBuilt,
+            relay_urls: Vec::new(),
+        };
+        futures::future::ok(status)
+    });
+
     let client = base_client.clone();
     let _ = bus::bind(model::BUS_ID, move |ping: model::GsbPing| {
         cli_ping(client.clone(), ping.nodes)
