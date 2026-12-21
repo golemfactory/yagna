@@ -9,6 +9,7 @@ default = []
 service = []
 # Temporary to make goth integration tests work
 central-net = []
+iroh = ["dep:iroh"]
 encryption = ["ya-relay-client/encryption"]
 encryption-strict = ["encryption", "ya-relay-client/encryption-strict"]
 packet-trace-enable = [
@@ -26,7 +27,7 @@ ya-sb-util = { workspace = true }
 ya-service-api.workspace = true
 ya-service-api-interfaces.workspace = true
 ya-service-bus = { workspace = true, features = ["tls"] }
-ya-utils-networking.workspace = true
+ya-utils-networking = { workspace = true, features = ["dns"] }
 ya-packet-trace = { git = "https://github.com/golemfactory/ya-packet-trace" }
 
 actix.workspace = true
@@ -35,6 +36,7 @@ anyhow = "1.0"
 chrono = "0.4"
 futures = "0.3"
 humantime = "2.1"
+iroh = { version = "=1.7.0", optional = true, default-features = false, features = ["tls-ring"] }
 lazy_static = "1.4"
 log = "0.4"
 metrics = "0.12"
