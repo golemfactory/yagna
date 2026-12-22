@@ -12,8 +12,6 @@ use sha2::{Digest, Sha256};
 use ya_core_model::NodeId;
 use ya_relay_client::crypto::CryptoProvider;
 
-use super::super::crypto::IdentityCryptoProvider;
-
 pub(super) const ALPN: &[u8] = b"golem/gsb/1";
 const DOMAIN: &[u8] = b"golem/iroh/gsb/auth/v1\0";
 
@@ -108,12 +106,7 @@ impl Transcript {
             .into()
     }
 
-    async fn prove(
-        &self,
-        crypto: &IdentityCryptoProvider,
-        role: u8,
-        party: Party,
-    ) -> Result<Vec<u8>> {
+    async fn prove(&self, crypto: &impl CryptoProvider, role: u8, party: Party) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for id in party.ids() {
             let key = crypto.get(id).await?;
@@ -148,7 +141,7 @@ impl Transcript {
 pub(super) async fn authenticate(
     connection: &Connection,
     endpoint: EndpointId,
-    crypto: &IdentityCryptoProvider,
+    crypto: &impl CryptoProvider,
     outgoing: Option<(NodeId, NodeId)>,
     allowed: impl Fn(NodeId) -> bool,
 ) -> Result<Authenticated> {
@@ -188,7 +181,9 @@ pub(super) async fn authenticate(
             [&fresh, &answer[..32]],
             [local, remote],
         );
-        send(&mut tx, 3, &transcript.prove(crypto, 1, local).await?).await?;
+        let proof = transcript.prove(crypto, 1, local).await?;
+        ensure!(allowed(default) && allowed(caller), "identity changed");
+        send(&mut tx, 3, &proof).await?;
         let proofs = receive(&mut rx, 4, remote.ids().count() * 65).await?;
         transcript.verify(2, remote, &proofs)?;
         ensure!(allowed(default) && allowed(caller), "identity changed");
@@ -221,7 +216,9 @@ pub(super) async fn authenticate(
         let proofs = receive(&mut rx, 3, remote.ids().count() * 65).await?;
         transcript.verify(1, remote, &proofs)?;
         ensure!(allowed(default) && allowed(target), "identity changed");
-        send(&mut tx, 4, &transcript.prove(crypto, 2, local).await?).await?;
+        let proof = transcript.prove(crypto, 2, local).await?;
+        ensure!(allowed(default) && allowed(target), "identity changed");
+        send(&mut tx, 4, &proof).await?;
         receive(&mut rx, 5, 0).await?;
         connection.set_max_concurrent_bi_streams((super::STREAMS + 1).into());
         Ok(Authenticated {

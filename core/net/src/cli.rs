@@ -297,28 +297,30 @@ impl NetCommand {
                     .send(model::FindNode { node_id })
                     .await??;
                 let mut output = node_value(node)?;
-                if capability().await?.is_some() {
-                    let hint = bus::service(model::BUS_ID)
+                let ticket = match capability().await {
+                    Ok(Some(_)) => bus::service(model::BUS_ID)
                         .send(model::TransportFind { node: peer })
-                        .await;
-                    let ticket = match hint {
-                        Ok(Ok(ticket)) => ticket,
-                        _ => model::PeerTicket {
-                            status: "unavailable".into(),
-                            endpoint_id: None,
-                            relay_urls: vec![],
-                        },
-                    };
-                    if details {
-                        output["iroh"] = json!(ticket);
-                    } else if !is_json {
-                        output["iroh"] = json!({"status":ticket.status});
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    Ok(None) => {
+                        anyhow::ensure!(
+                            !details,
+                            "Iroh discovery requires a transport-aware hybrid daemon"
+                        );
+                        return CommandOutput::object(output);
                     }
-                } else {
-                    anyhow::ensure!(
-                        !details,
-                        "Iroh discovery requires a transport-aware hybrid daemon"
-                    );
+                    Err(_) => None,
+                }
+                .unwrap_or_else(|| model::PeerTicket {
+                    status: "unavailable".into(),
+                    endpoint_id: None,
+                    relay_urls: vec![],
+                });
+                if details {
+                    output["iroh"] = json!(ticket);
+                } else if !is_json {
+                    output["iroh"] = json!({"status":ticket.status});
                 }
                 CommandOutput::object(output)
             }

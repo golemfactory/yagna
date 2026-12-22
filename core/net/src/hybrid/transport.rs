@@ -1,12 +1,14 @@
 //! Route selection is local to a call. A prepared stream has no fallback method.
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::TryFrom;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures::{channel::mpsc, StreamExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::time::timeout;
 use ya_core_model::{
     net::{
@@ -67,6 +69,7 @@ impl RouteBook {
                 channel: channel.into(),
                 direction: direction.into(),
                 diagnostic,
+                decided_at: chrono::Utc::now().to_rfc3339(),
                 active_rpcs: 0,
                 current_path: None,
                 decision,
@@ -109,6 +112,7 @@ impl RouteBook {
 struct Admission {
     fifo: Mutex<()>,
     cancelled: Cell<bool>,
+    disconnect: Notify,
 }
 
 #[derive(Clone)]
@@ -119,6 +123,7 @@ pub(super) struct Router {
     #[cfg(feature = "iroh")]
     pub iroh: Option<super::iroh::Runtime>,
     queues: Rc<RefCell<HashMap<Key, Rc<Admission>>>>,
+    queued_bytes: Arc<Semaphore>,
 }
 
 pub(super) struct Frame {
@@ -133,7 +138,7 @@ enum Prepared {
     Iroh(Option<Box<super::iroh::RpcStream>>),
 }
 
-fn channel_name(channel: TransportType) -> &'static str {
+pub(super) fn channel_name(channel: TransportType) -> &'static str {
     match channel {
         TransportType::Reliable => "Reliable",
         TransportType::Transfer => "Transfer",
@@ -154,6 +159,7 @@ impl Router {
             #[cfg(feature = "iroh")]
             iroh,
             queues: Default::default(),
+            queued_bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
         }
     }
 
@@ -209,39 +215,41 @@ impl Router {
             })
             .collect::<Vec<_>>();
         let sessions = self.sessions();
-        let connected = self.client.connected_nodes().await;
+        let connected: HashSet<_> = self
+            .client
+            .connected_nodes()
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         for row in &mut rows {
             if row.decision.transport == "iroh" {
                 row.current_path = sessions
                     .iter()
                     .find(|s| s.local_id == row.local_id && s.node_id == row.node_id)
                     .map(|s| s.path.clone());
-            } else if row.decision.transport == "ya-relay"
-                && connected.iter().any(|(id, _)| *id == row.node_id)
-            {
+            } else if row.decision.transport == "ya-relay" && connected.contains(&row.node_id) {
                 row.current_path = Some(self.relay_path(row.node_id).await.into());
             }
         }
         rows
     }
 
+    // Only sample a node with evidence of a live route. is_p2p also returns
+    // false for an unknown peer.
     async fn relay_path(&self, peer: NodeId) -> &'static str {
         if self.client.is_p2p(peer).await {
             "direct"
-        } else if self
-            .client
-            .connected_nodes()
-            .await
-            .iter()
-            .any(|(id, _)| *id == peer)
-        {
-            "relay"
         } else {
-            "unknown"
+            "relay"
         }
     }
 
     pub async fn disconnect(&self, peer: NodeId) -> Result<()> {
+        ensure!(
+            peer != NodeId::default() && !self.state.is_local(peer),
+            "expected a remote peer"
+        );
         #[cfg(feature = "iroh")]
         let peers = self
             .iroh
@@ -253,6 +261,7 @@ impl Router {
         self.queues.borrow_mut().retain(|(_, id, _), gate| {
             if peers.contains(id) {
                 gate.cancelled.set(true);
+                gate.disconnect.notify_waiters();
                 false
             } else {
                 true
@@ -260,13 +269,14 @@ impl Router {
         });
         self.book.clear(&peers);
         self.state.cancel_requests(&peers);
-        let connected = self.client.connected_nodes().await;
+        // The relay client also cancels initialization for a pending session.
+        let mut result = Ok(());
         for id in peers {
-            if connected.iter().any(|(node, _)| *node == id) {
-                self.client.disconnect(id).await?;
+            if let Err(err) = self.client.disconnect(id).await {
+                result = Err(err.into());
             }
         }
-        Ok(())
+        result
     }
 
     fn queue(&self, key: Key) -> Result<Rc<Admission>> {
@@ -285,6 +295,7 @@ impl Router {
         &self,
         key: Key,
         choice: Choice,
+        diagnostic: bool,
         frame: Option<&Frame>,
     ) -> Result<(Route, Prepared)> {
         let start = Instant::now();
@@ -316,7 +327,7 @@ impl Router {
             };
             #[cfg(not(feature = "iroh"))]
             let reason = {
-                let _ = caller;
+                let _ = (caller, frame);
                 "not-built"
             };
             ensure!(choice != Choice::Iroh, "Iroh {reason}");
@@ -326,20 +337,24 @@ impl Router {
             route.fallback_reason = Some("channel-policy".into());
         }
         route.transport = "ya-relay".into();
-        route.reused = self
-            .client
-            .connected_nodes()
-            .await
-            .iter()
-            .any(|(id, _)| *id == peer);
+        // Do not enumerate every peer on the UDP, Transfer or Reliable data path.
+        route.reused = diagnostic
+            && self
+                .client
+                .connected_nodes()
+                .await
+                .iter()
+                .any(|(id, _)| *id == peer);
         let mut sender = self
             .state
             .forward_sink(self.client.clone(), peer, channel)
             .await?;
-        if frame.is_none() {
+        if diagnostic {
             sender.connect().await?;
+            route.path = self.relay_path(peer).await.into();
+        } else {
+            route.path = "unknown".into();
         }
-        route.path = self.relay_path(peer).await.into();
         route.setup_ms = if route.reused && route.fallback_reason.is_none() {
             0.0
         } else {
@@ -348,22 +363,45 @@ impl Router {
         Ok((route, Prepared::Relay(Box::new(sender))))
     }
 
-    pub async fn route(
+    // Reserve capacity synchronously, before the GSB handler spawns the send task.
+    pub fn route(
         &self,
         key: Key,
         choice: Choice,
         diagnostic: bool,
         frame: Option<Frame>,
+    ) -> impl std::future::Future<Output = Result<Route>> + 'static {
+        let admitted = self.queue(key).and_then(|gate| {
+            let bytes = u32::try_from(frame.as_ref().map_or(0, |f| f.bytes.len()))?;
+            let budget = self
+                .queued_bytes
+                .clone()
+                .try_acquire_many_owned(bytes)
+                .context("network send queue full")?;
+            Ok((gate, budget, frame))
+        });
+        let router = self.clone();
+        async move {
+            let (gate, _budget, frame) = admitted?;
+            router.send(gate, key, choice, diagnostic, frame).await
+        }
+    }
+
+    async fn send(
+        &self,
+        gate: Rc<Admission>,
+        key: Key,
+        choice: Choice,
+        diagnostic: bool,
+        frame: Option<Frame>,
     ) -> Result<Route> {
-        let gate = self.queue(key)?;
         let turn = gate.fifo.lock().await;
         ensure!(!gate.cancelled.get(), "peer disconnected");
-        let (route, prepared) = timeout(
-            Duration::from_secs(10),
-            self.prepare(key, choice, frame.as_ref()),
-        )
-        .await
-        .context("route timeout")??;
+        let (mut route, prepared) = tokio::select! {
+            _ = gate.disconnect.notified() => bail!("peer disconnected"),
+            result = timeout(Duration::from_secs(10), self.prepare(key, choice, diagnostic, frame.as_ref())) =>
+                result.context("route timeout")??,
+        };
         ensure!(!gate.cancelled.get(), "peer disconnected");
         let (local, peer, channel) = key;
         let active = self.book.record(
@@ -389,6 +427,19 @@ impl Router {
                 if let Err(e) = sender.send(frame.bytes.into()).await {
                     self.state.remove_request(&frame.id);
                     bail!("relay send failed: {e}");
+                }
+                if !diagnostic && !gate.cancelled.get() {
+                    route.path = self.relay_path(peer).await.into();
+                    // The per-route lock still protects this decision. The completed
+                    // send is evidence of a live path even for a cached sender.
+                    if let Some((row, _)) = self.book.0.borrow_mut().iter_mut().find(|(r, _)| {
+                        (r.local_id, r.node_id) == (local, peer)
+                            && r.channel == channel_name(channel)
+                            && r.direction == "outgoing"
+                            && !r.diagnostic
+                    }) {
+                        row.decision.path.clone_from(&route.path);
+                    }
                 }
             }
             #[cfg(feature = "iroh")]

@@ -1,11 +1,16 @@
 # Iroh as the preferred Reliable transport for Yagna
 
-**Status** — The first stage implements relay selection and local diagnostics
-on top of Yagna `release/v0.18` at `b6666ee5`. The endpoint, ticket exchange,
-authentication and GSB routing below are proposals for review. All calls
-still use the existing transport.
+**Implementation status** — The hybrid daemon supports relay selection,
+signed endpoint tickets, mutual Golem authentication and one bidirectional
+QUIC stream per Reliable GSB call. It uses Iroh relays exclusively for QUIC.
+UDP, Transfer and broadcast stay on ya-relay. For a two-node check, see
+[Test discovery and delivery](iroh-cli.md#test-discovery-and-delivery).
 
-## Relay selection in the first stage
+The sections below describe the protocol and its review criteria. Direct
+Iroh paths, production rollout and the full integration matrix remain
+separate work.
+
+## Relay selection
 
 The [hybrid daemon](../../core/net/src/hybrid/service.rs) starts one
 [background lookup](../../core/net/src/hybrid/iroh.rs) by default. It queries
@@ -30,7 +35,9 @@ Set `YA_NET_IROH_ENABLED=false` before starting the daemon to skip this lookup.
   public pool again.
 
 Use [`yagna net status --details`](iroh-cli.md) to inspect the selection.
-This stage neither connects to these relays nor advertises an Iroh endpoint.
+The [endpoint supervisor](../../core/net/src/hybrid/iroh/runtime.rs)
+binds the endpoint with this map and publishes one filtered home relay
+alongside its public endpoint ID. A changed map restarts the endpoint.
 
 ### Development relay check
 
@@ -49,7 +56,17 @@ It checks both endpoint IDs, opens two bidirectional streams on one
 connection and completes the second exchange while the first is pending.
 It does not load a Golem key or send a GSB message.
 
-## Decisions for review
+### Authenticated GSB check
+
+The standard unit suite runs
+[`authenticated_aliases_share_independent_gsb_streams`](../../core/net/src/hybrid/iroh/rpc.rs)
+when the `iroh` feature is enabled. Two loopback endpoints use disposable
+Golem keys, authenticate their default IDs and aliases, and dispatch
+`GsbRemotePing` calls through the local bus. The test holds one reply
+while a second call and a reverse call finish on the same connection.
+This test does not exercise publication on a live ya-relay server.
+
+## Transport decisions
 
 1. Enable Iroh by default in hybrid mode. Advertise a signed Iroh ticket
    alongside the existing UDP endpoints and prefer authenticated Iroh for
@@ -66,10 +83,10 @@ It does not load a Golem key or send a GSB message.
    the same privacy policy as the ticket. Provide a constrained Iroh relay
    mode for environments without these controls.
 
-The [network CLI proposal](iroh-cli.md) specifies how operators can check
+The [network CLI guide](iroh-cli.md) specifies how operators can check
 publication, identify the transport actually used and diagnose fallback.
 
-## Proposed behavior with a working receiver
+## Daemon behavior
 
 | Daemon state | Publication and routing |
 | --- | --- |
@@ -81,12 +98,10 @@ publication, identify the transport actually used and diagnose fallback.
 Read the setting at daemon startup. Accept `true` and `1` to enable it
 explicitly. An invalid value disables Iroh with a warning. A CLI process
 reports the daemon's effective state even when its own environment differs.
-Enable automatic publication only after the receiver, routing, diagnostics
-and compatibility tests are ready.
 
 ## Integration with the current code
 
-| Existing code | Proposed change |
+| Component | Responsibility |
 | --- | --- |
 | [Hybrid startup and shutdown](../../core/net/src/hybrid/service.rs) | Keep `build_client` and `FailFast::No`. Start an optional endpoint supervisor after the relay client is available. Own it on the existing Actix network thread. |
 | [Network configuration](../../core/net/src/config.rs) | Parse the startup switch `YA_NET_IROH_ENABLED` separately from mandatory relay settings. Default to enabled in hybrid mode. |
@@ -94,24 +109,13 @@ and compatibility tests are ready.
 | [GSB codec](../../core/net/src/hybrid/codec.rs) | Pass complete GSB packets to common dispatch. Keep the extra ya-relay framing in its adapter. |
 | [Local identities](../../core/net/src/service.rs) | Startup collects all IDs. Require a live unlocked identity for Iroh. Refresh the allowed local IDs and public service prefixes on identity changes. |
 
-Add `hybrid/transport.rs` with a local `TransportRouter`, an enum of prepared
-senders and an inbound context carrying the authenticated peer, transport,
-connection generation and reply path. Keep endpoint lifecycle, ticket policy,
-discovery, proofs and stream handling under `core/net/src/hybrid/iroh/`.
-Keep Iroh types out of the public network API.
-
-`State::forward_sink` currently receives only the destination and transport.
-Pass the local caller as well for outbound calls and pushes. The router selects
-a sender before data submission. Preserve local delivery, broadcast, neighbourhood
-discovery, `Unreliable` and initially `Transfer` on their current paths.
-
-`forward_handler` groups relay traffic by `(NodeId, TransportType)`. Its
-`NetRoute` can lose authentication when metadata changes. Keep that state
-private to the relay adapter. Each Iroh stream owns a separate decoder and
-borrows its connection's immutable authentication context. Share dispatch
-after deframing in `inbound_handler`.
-Pass an explicit reply path to `handle_request` instead of running transport
-selection again. A request received via ya-relay always gets a ya-relay reply.
+The [router](../../core/net/src/hybrid/transport.rs) selects the transport
+for each outgoing call before submission. The local acting ID, requested
+peer and channel identify the queue. The relay adapter still owns
+`State::forward_sink` and the relay reply map. Incoming Iroh requests
+use a separate [stream handler](../../core/net/src/hybrid/iroh/rpc.rs)
+with the existing GSB codec and public-service mapping. A reply always
+uses the transport that delivered its request.
 
 ## Threat model
 
@@ -132,7 +136,7 @@ are outside the delivery guarantee.
 | Resource exhaustion | Bound unauthenticated work, signatures, active connections, streams, buffered bytes, pending RPCs and cache entries. |
 | Connection failure after submission | Report uncertain delivery through the existing error path. Never silently resubmit the RPC. |
 
-## Mutual authentication proposal
+## Mutual authentication
 
 The [signed alternative address](https://github.com/golemfactory/ya-relay/blob/029360c95792d32ad9f70948fbd1a25453c0a40f/docs/alternative-addresses.md)
 lets the client look up a default ID or alias. The lookup returns bytes.
@@ -176,7 +180,7 @@ label `EXPORTER-Channel-Binding` and empty context per
 Use it only for this single authentication exchange. Fail closed if export
 fails. Reconnect for a new authentication context.
 
-Concatenate the proposed canonical bytes in the order below. Use raw
+Concatenate the canonical bytes in the order below. Use raw
 identifiers and a single zero byte after the domain string.
 
 ```text
@@ -199,8 +203,8 @@ order. A peer cannot add aliases by listing them. The initiator discloses its
 acting identity to the ticket endpoint during login. Avoid sending any other
 aliases or GSB content during this phase.
 
-After verification, construct immutable `AuthenticatedIdentities` with the
-proved default first and the distinct proved alias second, if any. For
+After verification, the [authentication module](../../core/net/src/hybrid/iroh/auth.rs)
+retains the proved default and acting IDs for each party. For
 calls initiated by C, require caller `C_caller` and target `S_target`.
 For calls initiated by S, require caller `S_target` and target `C_caller`.
 Use a separate authenticated connection for a different pair of acting IDs.
@@ -246,7 +250,11 @@ private networks must be able to supply their own trusted map.
 
 ### Direct path controls
 
-Apply the following policy to local publication and to received tickets.
+The daemon calls `clear_ip_transports()` and accepts relay connections
+from its selected map. The [ticket filter](../../core/net/src/hybrid/iroh/tickets.rs)
+reconstructs each address with the endpoint ID and one approved relay URL.
+It discards every IP candidate. Before enabling direct paths, apply the
+following additional policy to publication, candidate exchange and dialing.
 
 - Use only canonical, global unicast IP addresses and valid nonzero ports.
   Exclude local interfaces as dial targets, private, loopback, link-local,
@@ -432,17 +440,17 @@ end. Track active sessions, handshakes and queued bytes. Use bounded labels
 only. Keep peer IDs, URLs, tickets, signatures and channel bindings out of
 metrics and diagnostic logs.
 
-## Pull requests and CI acceptance criteria
+## Validation plan
 
-The first stage covers 1a. Build and run tests on CI only. Keep the
-existing relay path operational at every stage and leave central mode intact.
+Use the existing pull request CI. The table groups review scenarios by
+component. It describes the evidence to collect before rollout.
 
-| PR | Change | CI evidence required |
+| Stage | Change | CI evidence required |
 | --- | --- | --- |
 | 1a | Update the ya-relay client and lockfile. Enable Iroh relay selection and local status by default. | Verify the separate VPN stack pin, SRV parsing, map selection, refresh failures and public fallback. |
 | 1b | Add the optional endpoint, key lifecycle, address policy, publisher and metrics. Keep advertisement in controlled tests until the receiver is ready. | Verify disabled mode, bind failure, ticket size boundaries, path selection, change deduplication, withdrawal, relay restart with restored sessions, Yagna restart and key rotation. Inspect actual network traffic for forbidden paths. |
 | 2a | Add bounded discovery, ticket validation and connection pooling. | Test absent, invalid, oversized, stale and disallowed tickets, negative caching, timeouts, concurrent lookups and old relay behavior. |
-| 2b | Implement reviewed proofs on a test-only probe ALPN. No GSB dispatch. | Connect two real endpoints through a test Iroh relay and over controlled direct IP. Check matching exporters, different exporters on reconnect, known transcript vectors, replay rejection, role reversal, wrong endpoint, wrong Golem ID, alias lock and simultaneous dials. |
+| 2b | Check proofs on the control stream before GSB dispatch. | Connect two real endpoints through a test Iroh relay and over controlled direct IP. Check matching exporters, different exporters on reconnect, known transcript vectors, replay rejection, role reversal, wrong endpoint, wrong Golem ID, alias lock and simultaneous dials. |
 | 3a | Extract transport selection, reply paths and common dispatch. Keep the relay path active. | Compare GSB frame bytes, caller validation, errors, pushes and streaming replies against the baseline. Verify strict and compatibility builds. |
 | 3b | Support `golem/gsb/1` for Reliable calls. Open one stream per RPC. | Verify concurrent forward and reverse calls, ordered dispatch, independent completion, cancellation, bounded memory and fallback with real Yagna processes. |
 | 3c | Add local diagnostics and the [network CLI](iroh-cli.md). | Snapshot existing contracts and test route selection, forced probes, mixed versions and disconnect races. |
@@ -479,7 +487,7 @@ existing relay path operational at every stage and leave central mode intact.
   `rustls-no-provider` for the reviewed Iroh dependencies. They supply
   their own Rustls configuration with embedded WebPKI roots. Inspect the
   constructors again before allowing a different consumer or version.
-- Add explicit feature-on tests. The existing [CI workflow](../../.github/workflows/ci.yml)
+- The existing [CI workflow](../../.github/workflows/ci.yml)
   gates Windows, macOS and integration jobs separately. All-feature Clippy
   does not run the optional transport tests. Require actual Linux, Windows
   and macOS results and check supported cross-builds. Test two default
@@ -515,6 +523,5 @@ existing relay path operational at every stage and leave central mode intact.
    incomplete requests. Verify bounded queues, admission deadlines, cleanup,
    independent progress of other peers and orderly shutdown.
 
-The production rollout of ya-relay-server and Yagna is separate from this
-proposal. Set `YA_NET_IROH_ENABLED=false` on the daemon and restart to
+Production deployment of ya-relay-server and Yagna is separate. Set `YA_NET_IROH_ENABLED=false` on the daemon and restart to
 return to the existing data path.

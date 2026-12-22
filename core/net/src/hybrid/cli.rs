@@ -285,7 +285,7 @@ async fn probes(
         let mut peers = std::collections::HashMap::new();
         if choice != Choice::Iroh {
             for (id, alias) in router.client.connected_nodes().await {
-                if !router.state.is_local(id) {
+                if id != NodeId::default() && !router.state.is_local(id) {
                     peers.insert(id, alias);
                 }
             }

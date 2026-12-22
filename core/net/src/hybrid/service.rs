@@ -49,7 +49,7 @@ use crate::hybrid::crypto::IdentityCryptoProvider;
 use crate::service::NET_TYPE;
 use crate::{broadcast, NetType};
 
-use super::transport::{Active, Frame, RouteBook, Router};
+use super::transport::{channel_name, Active, Frame, RouteBook, Router};
 use ya_core_model::net::local::TransportChoice;
 
 pub(super) type BusSender = mpsc::Sender<ResponseChunk>;
@@ -654,21 +654,18 @@ fn forward_bus_to_net(
         }
     };
 
-    tokio::task::spawn_local(async move {
-        let frame = Frame {
+    let pending = router.route(
+        (caller_id, remote_id, transport),
+        TransportChoice::Auto,
+        false,
+        Some(Frame {
             id: request_id.clone(),
             bytes: msg,
             reply: Some(tx.clone()),
-        };
-        if let Err(e) = router
-            .route(
-                (caller_id, remote_id, transport),
-                TransportChoice::Auto,
-                false,
-                Some(frame),
-            )
-            .await
-        {
+        }),
+    );
+    tokio::task::spawn_local(async move {
+        if let Err(e) = pending.await {
             handler_reply_service_err(request_id, format!("Net: {e}"), tx);
         }
     });
@@ -705,21 +702,18 @@ fn push_bus_to_net(
         }
     };
 
-    tokio::task::spawn_local(async move {
-        let frame = Frame {
+    let pending = router.route(
+        (caller_id, remote_id, transport),
+        TransportChoice::Auto,
+        false,
+        Some(Frame {
             id: request_id,
             bytes: msg,
             reply: None,
-        };
-        if let Err(e) = router
-            .route(
-                (caller_id, remote_id, transport),
-                TransportChoice::Auto,
-                false,
-                Some(frame),
-            )
-            .await
-        {
+        }),
+    );
+    tokio::task::spawn_local(async move {
+        if let Err(e) = pending.await {
             counter!("net.push_failed", 1);
             log::debug!("Push failed: {e}");
         }
@@ -897,8 +891,15 @@ fn inbound_handler(
             match codec::decode_message(payload.as_ref()) {
                 Ok(Some(GsbMessage::CallRequest(request @ ya_sb_proto::CallRequest { .. }))) => {
                     if request.no_reply {
-                        handle_push(client, request, remote_id, state, authenticated_identities)
-                            .await
+                        handle_push(
+                            client,
+                            request,
+                            remote_id,
+                            state,
+                            transport,
+                            authenticated_identities,
+                        )
+                        .await
                     } else {
                         handle_request(
                             client,
@@ -943,6 +944,7 @@ async fn handle_push(
     request: ya_sb_proto::CallRequest,
     remote_id: NodeId,
     state: State,
+    transport: TransportType,
     authenticated_identities: Option<AuthenticatedIdentities>,
 ) -> anyhow::Result<()> {
     let caller_id = parse_caller_id(&request.caller)?;
@@ -957,6 +959,9 @@ async fn handle_push(
     .await?;
 
     let address = request.address;
+    let active = state
+        .incoming_relay(&client, &address, caller_id, remote_id, transport)
+        .await;
     let request_id = request.request_id;
 
     log::debug!("Handle push request {request_id} to {address} from {remote_id}");
@@ -974,6 +979,7 @@ async fn handle_push(
     };
 
     tokio::task::spawn_local(async move {
+        let _active = active;
         let _ = fut.await;
         log::debug!("Handled push request: {request_id} from: {caller_id}");
     });
@@ -1002,6 +1008,9 @@ async fn handle_request(
     .await?;
 
     let address = request.address;
+    let active = state
+        .incoming_relay(&client, &address, caller_id, remote_id, transport)
+        .await;
     let request_id = request.request_id;
     let request_id_chain = request_id.clone();
     let request_id_filter = request_id.clone();
@@ -1066,6 +1075,7 @@ async fn handle_request(
 
     tokio::task::spawn_local(
         async move {
+            let _active = active;
             let mut sink = state.forward_sink(client, caller_id, transport).await?;
             let mut stream = Box::pin(stream);
 
@@ -1337,6 +1347,7 @@ pub(super) struct State {
 #[derive(Default)]
 struct StateInner {
     requests: HashMap<String, Request<BusSender>>,
+    until_request_cleanup: usize,
     routes: HashMap<NetSinkKey, NetRoute>,
     ids: HashSet<NodeId>,
     services: HashSet<String>,
@@ -1344,7 +1355,7 @@ struct StateInner {
 }
 
 impl State {
-    fn new(ids: impl IntoIterator<Item = NodeId>, services: HashSet<String>) -> Self {
+    pub(super) fn new(ids: impl IntoIterator<Item = NodeId>, services: HashSet<String>) -> Self {
         Self {
             book: RouteBook::default(),
             inner: Rc::new(RefCell::new(StateInner {
@@ -1376,6 +1387,29 @@ impl State {
             .collect();
     }
 
+    async fn incoming_relay(
+        &self,
+        client: &Client,
+        address: &str,
+        caller: NodeId,
+        remote: NodeId,
+        channel: TransportType,
+    ) -> Option<Active> {
+        let (local, _) = parse_net_to_addr(address).ok()?;
+        if !self.is_local(local) {
+            return None;
+        }
+        let path = if client.is_p2p(remote).await {
+            "direct"
+        } else {
+            "relay"
+        };
+        Some(
+            self.book
+                .incoming(local, caller, channel_name(channel), "ya-relay", path),
+        )
+    }
+
     pub(super) fn register(
         &self,
         id: &str,
@@ -1385,7 +1419,11 @@ impl State {
         active: Active,
     ) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        inner.requests.retain(|_, r| !r.tx.is_closed());
+        if inner.until_request_cleanup == 0 {
+            inner.requests.retain(|_, r| !r.tx.is_closed());
+            inner.until_request_cleanup = 64;
+        }
+        inner.until_request_cleanup -= 1;
         anyhow::ensure!(!inner.requests.contains_key(id), "duplicate request id");
         inner.requests.insert(
             id.into(),

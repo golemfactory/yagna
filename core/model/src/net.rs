@@ -262,6 +262,7 @@ pub mod local {
         pub channel: String,
         pub direction: String,
         pub diagnostic: bool,
+        pub decided_at: String,
         pub active_rpcs: usize,
         pub current_path: Option<String>,
         pub decision: Route,

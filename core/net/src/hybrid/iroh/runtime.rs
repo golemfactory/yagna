@@ -33,6 +33,12 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 const SESSION_LIFETIME: Duration = Duration::from_secs(1800);
 type Pair = (NodeId, NodeId);
 
+struct DialFailure {
+    retry: Instant,
+    attempts: u32,
+    reason: &'static str,
+}
+
 #[derive(Clone)]
 pub(crate) struct Runtime(Rc<Inner>);
 
@@ -54,7 +60,7 @@ struct Inner {
     worker: RefCell<Option<JoinHandle<()>>>,
     lookup: tickets::Cache,
     sessions: RefCell<Vec<Rc<Session>>>,
-    failed: RefCell<HashMap<NodeId, (Instant, u32)>>,
+    failed: RefCell<HashMap<NodeId, DialFailure>>,
     disconnected: RefCell<HashMap<NodeId, Instant>>,
     pending: RefCell<HashMap<EndpointId, Instant>>,
     handshakes: Semaphore,
@@ -131,6 +137,7 @@ impl Runtime {
         inner.generation.set(inner.generation.get() + 1);
         inner.lookup.clear();
         inner.failed.borrow_mut().clear();
+        inner.pending.borrow_mut().clear();
         inner.ack.take();
         for session in inner.sessions.take() {
             session.conn.close(0u32.into(), b"network changed");
@@ -485,23 +492,35 @@ impl Runtime {
                 incoming.ignore();
                 continue;
             }
-            pending.insert(endpoint_id, Instant::now());
+            let start = Instant::now();
+            pending.insert(endpoint_id, start);
             let this = self.clone();
             let generation = self.0.generation.get();
             let id = ep.id();
             tokio::task::spawn_local(async move {
-                if !matches!(
-                    timeout(HANDSHAKE, this.accept(incoming, id, generation)).await,
+                if matches!(
+                    timeout(HANDSHAKE, this.accept(incoming, id, generation, start)).await,
                     Ok(Ok(()))
                 ) {
+                    // A second authenticated acting pair can use this endpoint immediately.
+                    let mut pending = this.0.pending.borrow_mut();
+                    if pending.get(&endpoint_id) == Some(&start) {
+                        pending.remove(&endpoint_id);
+                    }
+                } else {
                     metrics::counter!("net.iroh.inbound_rejected", 1);
                 }
             });
         }
     }
 
-    async fn accept(&self, incoming: Incoming, id: EndpointId, generation: u64) -> Result<()> {
-        let start = Instant::now();
+    async fn accept(
+        &self,
+        incoming: Incoming,
+        id: EndpointId,
+        generation: u64,
+        start: Instant,
+    ) -> Result<()> {
         let _permit = self.0.handshakes.try_acquire()?;
         let conn = incoming.await?;
         self.establish(conn, id, generation, start, None).await?;
@@ -539,17 +558,7 @@ impl Runtime {
         );
         let key = (local.acting, remote.acting);
         let initiated = outgoing.is_some();
-        let new = Rc::new(Session {
-            conn,
-            local,
-            remote,
-            initiated,
-            created: Instant::now(),
-            outgoing: Cell::new(0),
-            incoming: Cell::new(0),
-            sent: Cell::new(0),
-            received: Cell::new(0),
-        });
+        let new = Session::new(conn, local, remote, initiated);
         if let Some(old) = self.session(key) {
             let prefer_new = old.initiated != initiated && initiated == (id < new.conn.remote_id());
             if !prefer_new {
@@ -645,14 +654,15 @@ impl Runtime {
                 .borrow()
                 .clone()
                 .ok_or("endpoint-unavailable")?;
-            if self
+            if let Some(failure) = self
                 .0
                 .failed
                 .borrow()
                 .get(&key.1)
-                .is_some_and(|(until, _)| *until > Instant::now())
+                .filter(|f| f.retry > Instant::now())
             {
-                return Err("backoff");
+                metrics::counter!("net.iroh.backoff", 1);
+                return Err(failure.reason);
             }
             let dial = timeout(HANDSHAKE, self.dial(key, ep))
                 .await
@@ -666,12 +676,19 @@ impl Runtime {
                     if reason != "ticket-absent" {
                         self.0.lookup.forget(key.1);
                         let mut failed = self.0.failed.borrow_mut();
-                        failed.retain(|_, (until, _)| until.elapsed() < Duration::from_secs(60));
-                        if failed.len() < 256 {
-                            let count = failed.get(&key.1).map_or(1, |(_, n)| (n + 1).min(5));
+                        failed.retain(|_, f| f.retry.elapsed() < Duration::from_secs(60));
+                        if failed.len() < 256 || failed.contains_key(&key.1) {
+                            let attempts =
+                                failed.get(&key.1).map_or(1, |f| (f.attempts + 1).min(5));
+                            let wait = Duration::from_secs(1 << attempts)
+                                + Duration::from_millis(rand::random::<u64>() % 1000);
                             failed.insert(
                                 key.1,
-                                (Instant::now() + Duration::from_secs(1 << count), count),
+                                DialFailure {
+                                    retry: Instant::now() + wait,
+                                    attempts,
+                                    reason,
+                                },
                             );
                         }
                     }

@@ -27,7 +27,7 @@ pub(crate) const MAX_FRAME: usize = 4 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub(crate) struct Session {
+pub(super) struct Session {
     pub conn: Connection,
     pub local: Party,
     pub remote: Party,
@@ -40,6 +40,20 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub fn new(conn: Connection, local: Party, remote: Party, initiated: bool) -> Rc<Self> {
+        Rc::new(Self {
+            conn,
+            local,
+            remote,
+            initiated,
+            created: Instant::now(),
+            outgoing: Cell::new(0),
+            incoming: Cell::new(0),
+            sent: Cell::new(0),
+            received: Cell::new(0),
+        })
+    }
+
     pub fn path(&self) -> &'static str {
         for p in self.conn.paths().iter().filter(|p| p.is_selected()) {
             if p.is_relay() {
@@ -247,6 +261,12 @@ impl RpcStream {
         Ok((self, request))
     }
 
+    fn finish_reply(&mut self) -> Result<()> {
+        self.tx.finish()?;
+        self.finished = true;
+        Ok(())
+    }
+
     fn dispatch(mut self, state: &State, request: CallRequest, book: &RouteBook) {
         let session = self.session.clone();
         if session.conn.close_reason().is_some() {
@@ -267,8 +287,10 @@ impl RpcStream {
             let push = bus::push(&address, &request.caller, &request.data);
             tokio::task::spawn_local(async move {
                 let _active = active;
-                if matches!(timeout(IDLE_TIMEOUT, push).await, Ok(Ok(_))) {
-                    self.finished = self.tx.finish().is_ok();
+                if !matches!(timeout(IDLE_TIMEOUT, push).await, Ok(Ok(_)))
+                    || self.finish_reply().is_err()
+                {
+                    metrics::counter!("net.iroh.reply_failed", 1);
                 }
             });
             return;
@@ -296,9 +318,7 @@ impl RpcStream {
                         break;
                     }
                 }
-                self.tx.finish()?;
-                self.finished = true;
-                anyhow::Ok(())
+                self.finish_reply()
             };
             tokio::select! {
                 _=session.conn.closed()=>{},
@@ -335,6 +355,155 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hybrid::iroh::auth;
+    use ::iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
+    use futures::channel::mpsc;
+    use tokio::sync::Notify;
+    use ya_core_model::net::GsbRemotePing;
+    use ya_relay_client::crypto::FallbackCryptoProvider;
+    use ya_service_bus::{serialization, typed, RpcMessage};
+
+    fn test_identity(seed: u8) -> (FallbackCryptoProvider, NodeId) {
+        let mut provider = FallbackCryptoProvider::default();
+        let key = ethsign::SecretKey::from_raw(&[seed; 32]).unwrap();
+        let alias = NodeId::from(*key.public().address());
+        provider.add(key);
+        (provider, alias)
+    }
+
+    async fn loopback() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![auth::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    async fn ping(session: &Rc<Session>, capacity: &Arc<Semaphore>, id: &str) {
+        let address = format!(
+            "{}/iroh-test/{id}/{}",
+            net::net_service(session.remote.acting),
+            GsbRemotePing::ID
+        );
+        let data = codec::encode_request(
+            session.local.acting,
+            address,
+            id.into(),
+            serialization::to_vec(&GsbRemotePing {}).unwrap(),
+            false,
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        session
+            .open(permit)
+            .await
+            .unwrap()
+            .submit(&data, id, Some(tx))
+            .await
+            .unwrap();
+        let Some(ResponseChunk::Full(reply)) = rx.next().await else {
+            panic!("missing GSB reply");
+        };
+        let response: Result<GsbRemotePing, net::GenericNetError> =
+            serialization::from_slice(&reply).unwrap();
+        assert_eq!(response.unwrap(), GsbRemotePing {});
+    }
+
+    // Only the test endpoints use loopback. No external relay or discovery is needed.
+    #[actix_web::test]
+    async fn authenticated_aliases_share_independent_gsb_streams() {
+        timeout(Duration::from_secs(15), async {
+            let (client, server) = futures::join!(loopback(), loopback());
+            let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+            let (outbound, inbound) = futures::join!(client.connect(addr, auth::ALPN), async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let outbound = outbound.unwrap();
+            let (a, caller) = test_identity(1);
+            let (b, target) = test_identity(2);
+            let (left, right) = futures::join!(
+                auth::authenticate(&outbound, client.id(), &a, Some((caller, target)), |id| id
+                    == caller
+                    || id == a.default_node_id()),
+                auth::authenticate(&inbound, server.id(), &b, None, |id| id == target
+                    || id == b.default_node_id()),
+            );
+            let (left, right) = (left.unwrap(), right.unwrap());
+            assert_eq!(left.local, right.remote);
+            assert_eq!(right.local, left.remote);
+            assert_eq!(right.remote.acting, caller);
+            assert_eq!(left.remote.acting, target);
+            let from = Session::new(outbound, left.local, left.remote, true);
+            let to = Session::new(inbound, right.local, right.remote, false);
+            let capacity = Arc::new(Semaphore::new(4));
+            let started = Rc::new(Notify::new());
+            let release = Rc::new(Notify::new());
+            let signal = started.clone();
+            let wait = release.clone();
+            let _slow = typed::bind_with_caller(
+                "/public/iroh-test/slow",
+                move |id, ping: GsbRemotePing| {
+                    assert_eq!(id, caller.to_string());
+                    signal.notify_one();
+                    let wait = wait.clone();
+                    async move {
+                        wait.notified().await;
+                        Ok(ping)
+                    }
+                },
+            );
+            let _fast = typed::bind_with_caller(
+                "/public/iroh-test/fast",
+                move |id, ping: GsbRemotePing| async move {
+                    assert_eq!(id, caller.to_string());
+                    Ok(ping)
+                },
+            );
+            let _reverse = typed::bind_with_caller(
+                "/public/iroh-test/reverse",
+                move |id, ping: GsbRemotePing| async move {
+                    assert_eq!(id, target.to_string());
+                    Ok(ping)
+                },
+            );
+            let respond = |session: &Rc<Session>| {
+                let local = session.local.acting;
+                let state = State::new([local], [net::net_service(local)].into());
+                tokio::task::spawn_local(serve(
+                    session.clone(),
+                    state.clone(),
+                    state.book.clone(),
+                    capacity.clone(),
+                ))
+            };
+            let workers = [respond(&from), respond(&to)];
+            futures::join!(ping(&from, &capacity, "slow"), async {
+                started.notified().await;
+                assert_eq!(from.snapshot().active_streams, 1);
+                ping(&from, &capacity, "fast").await;
+                ping(&to, &capacity, "reverse").await;
+                assert_eq!(from.snapshot().active_streams, 1);
+                release.notify_one();
+            });
+            assert_eq!(from.snapshot().active_streams, 0);
+            assert_eq!(to.snapshot().active_streams, 0);
+            assert_eq!(from.snapshot().sent_bytes, to.snapshot().received_bytes);
+            assert_eq!(to.snapshot().sent_bytes, from.snapshot().received_bytes);
+            assert_eq!(capacity.available_permits(), 4);
+            for worker in workers {
+                worker.abort();
+            }
+            futures::join!(client.close(), server.close());
+        })
+        .await
+        .expect("GSB calls blocked each other");
+    }
+
     #[test]
     fn rejects_wrong_caller_target_channel_and_frame_size() {
         let local = NodeId::from([1; 20]);

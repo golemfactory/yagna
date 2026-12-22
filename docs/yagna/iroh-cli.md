@@ -1,39 +1,60 @@
 # Network CLI for hybrid Yagna
 
-## Available now
+## Test discovery and delivery
 
-Run `yagna net status --details` to inspect the hybrid daemon's
-[Iroh relay selection](iroh-transport.md#relay-selection-in-the-first-stage).
-The command reads local state without querying DNS or probing a server.
-The existing `yagna net status` output stays unchanged. With
-`yagna --json net status --details`, the status object includes this
-additional field when the example SRV record is present.
+Use two hybrid daemons built with the transport changes. The default Yagna
+build includes Iroh. The daemon keeps its UDP registration and attempts to
+publish a signed Iroh ticket as an additional address. The ya-relay server
+must support signed alternative addresses for discovery. A server that
+does not support them can still carry ordinary GSB traffic.
 
-```json
-{
-  "iroh": {
-    "relaySource": "golem-dns",
-    "relayUrls": ["https://iroh.dev.golem.network/"]
-  }
-}
-```
+1. On **each** node, check the local state. Get the remote node ID from
+   the other daemon's `nodeId` field.
 
-The source is `golem-dns` for usable SRV records or `public` for the
-production fallback. The list is empty for `pending`, `disabled` and
-`not-built`. This field reports configuration only. It gives no evidence
-of a successful connection or ticket publication. An older daemon can
-still serve plain `net status`.
+   ```sh
+   yagna --json net status --details | jq '{nodeId, iroh}'
+   ```
 
-The rest of this document proposes the interface for the complete
-[Iroh transport](iroh-transport.md). Examples use illustrative values.
+   Look for `endpoint: "ready"`, `publication: "acknowledged"` and at least
+   one entry in `advertisedRelays`. The current daemon uses an Iroh relay
+   for QUIC. The older discovery-only build, including `v0.18.3-rc1`,
+   reports only `relaySource` and `relayUrls`. That output confirms relay
+   selection alone. Upgrade both the daemon and CLI to test delivery.
 
-## What an operator should be able to tell
+2. Set `PEER` to the other node's Golem ID. Look up its signed ticket.
 
-With the standard hybrid daemon, Iroh starts automatically. The node
-keeps its UDP registration and advertises a signed additional address.
-For each eligible Reliable call, the daemon prefers authenticated Iroh
-and falls back to ya-relay before submission if necessary. No CLI command
-is needed to activate this behavior.
+   ```sh
+   yagna --json net find "$PEER" --details | jq '.iroh'
+   ```
+
+   A `usable` result includes the endpoint ID and an approved relay URL.
+   Check the endpoint ID against the other daemon's status. This lookup
+   does not connect to the peer. Allow five seconds for a cached `absent`
+   result to expire after publication.
+
+3. Force an authenticated Reliable round trip. Then check automatic routing.
+
+   ```sh
+   yagna --json net ping "$PEER" --transport iroh | jq '.[].reliable'
+   yagna --json net ping "$PEER" | jq '.[].reliable'
+   yagna --json net sessions --details | jq '.irohConnections'
+   yagna --json net routes "$PEER"
+   ```
+
+   A successful forced probe reports `transport: "iroh"` and a numeric
+   `elapsedMs`. It cannot fall back to ya-relay. On a healthy connection
+   the automatic probe can reuse the same session. Use `--transport ya-relay`
+   for a separate virtual TCP measurement. The CLI returns nonzero on a
+   failed forced single-peer probe. Use `set -o pipefail` when checking its
+   exit status through a shell pipeline.
+
+4. To check fallback, restart one daemon with `YA_NET_IROH_ENABLED=false`.
+   Repeat the automatic and forced probes from the other node. The
+   automatic probe can use ya-relay and report a `fallbackReason`. The
+   forced Iroh probe must fail. Remove the setting and restart to re-enable
+   Iroh. A restart rotates the public Iroh endpoint ID.
+
+## Command reference
 
 | Question | Command | Network activity |
 | --- | --- | --- |
@@ -48,167 +69,111 @@ is needed to activate this behavior.
 | What virtual sockets exist? | `yagna net sockets` | Existing smoltcp snapshot |
 | Which nodes are in the relay neighbourhood? | `yagna net list-neighbors <size>` | Existing ya-relay lookup or cache |
 
-Keep the commands under `net`. Add one read-only command, `routes`.
-Use `--details` on `status`, `sessions`, `find` and `connect` for the
-extended projection. Keep `--json` global. Identify which commands send
-traffic in their help text. No command changes persistent daemon settings.
+Use the global `--json` flag before `net`. Add `--details` to `status`,
+`sessions`, `find` or `connect` for the extended projection. No command
+changes persistent daemon settings.
 
-## Keep transport, path and evidence separate
-
-Use the same terminology in tables, help, JSON and metrics.
+## Transport and path
 
 | Transport | Path | Meaning |
 | --- | --- | --- |
-| `iroh` | `direct` | Authenticated QUIC over a selected IP path |
 | `iroh` | `relay` | Authenticated QUIC through an Iroh relay |
 | `ya-relay` | `direct` | Existing peer-to-peer route with virtual TCP for Reliable |
 | `ya-relay` | `relay` | Existing route forwarded through ya-relay-server |
 
-Use `unknown` when path evidence is missing. Identify a local bus
-short-circuit as `local` and never count it as a network success.
-The Iroh and ya-relay servers are different services. A change from an
-Iroh relay to a direct IP path leaves the authenticated connection and
-its RPC streams intact.
-
-Record the selected transport in the router at submission. For Iroh,
-sample the selected path with [`Connection::paths()`](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.paths)
-and follow [`paths_stream()`](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.paths_stream).
-Use `is_selected()`, then `is_ip()` or `is_relay()`. For ya-relay, check
-that a route exists before using `Client::is_p2p`. A false result can
-also mean no route. A path is a snapshot. During migration, preserve the
-path at submission and report the current path separately.
+The path can be `unknown` before a route is confirmed. A local
+short-circuit reports `local`. Direct Iroh IP paths are disabled in
+the daemon. See the [transport policy](iroh-transport.md#direct-path-controls).
 
 ## Status and discovery
 
 ### `net status`
 
-Keep the existing node, UDP addresses, session count and bandwidth fields.
-Label their scope in human output. Add a compact Iroh section by default.
-For example, the following node has a working endpoint and two authenticated
-connections. It has received confirmation of publication from ya-relay.
+The node, UDP addresses, session count and bandwidth fields describe
+ya-relay. Human output adds a compact Iroh section. In JSON, use
+`--details` for the additional `iroh` object.
 
-```text
-ya-relay    connected    sessions 3
-Iroh        ready        ticket acknowledged    advertised 1 direct, 1 relay
-            connections 2    active RPC streams 7
-```
-
-Read three independent facts from the daemon.
-
-- **Endpoint** — `not-built`, `disabled`, `starting`, `ready`, `degraded`
-  or `not-applicable` for central mode. Include a bounded reason for a
-  degraded state. The CLI's own environment has no effect on this value.
-- **Publication** — `none`, `pending`, `acknowledged`, `unsupported`,
-  `failed` or `withdrawn`. Only a successful acknowledgement for the
-  current ticket and relay session qualifies as `acknowledged`. A local
-  signed entry can still be pending. Invalidate the acknowledgement on
-  session change and show its age. A timeout does not prove withdrawal.
-- **Traffic** — Count authenticated QUIC connections separately from
-  active RPC streams. Exclude the control stream. Show counts of advertised
-  path types separately from actual traffic. Do not mix GSB payload bytes
-  with relay wire counters.
-
-`--details` adds the local public endpoint ID, the filtered advertised
-paths, last acknowledgement time, last failure reason and retry delay.
-Never print private candidates, unfiltered tickets, secrets or proofs.
-An unsupported ya-relay server leaves the daemon operational.
+- **Endpoint** can be `not-built`, `disabled`, `starting`, `ready` or
+  `degraded`. Check `lastError` and `retryAfterMs` when startup fails.
+  The setting belongs to the daemon. Central mode has no Iroh diagnostics.
+- **Relay selection** reports `golem-dns` for usable SRV records or
+  `public` for the production fallback. The list is empty for `pending`,
+  `disabled` and `not-built`. Compare the configured `relayUrls` with
+  the filtered `advertisedRelays` for the local endpoint.
+- **Publication** can be `none`, `pending`, `acknowledged`, `unsupported`,
+  `failed` or `withdrawn`. The acknowledgement refers to the current
+  ticket and ya-relay session. Check `acknowledgedAt` and
+  `acknowledgementAgeMs` for its timestamp and age.
+- **Traffic** counts authenticated QUIC connections and active RPC streams
+  separately. Each connection also has a control stream that is excluded
+  from the count. Zero active streams is normal after a ping finishes.
 
 ### `net find <node-id>`
 
-Keep `endpoints` for ordinary UDP addresses and `encryption` for the
-existing relay capabilities. Perform a bounded verified alternative lookup
-for exactly the requested identity, including an alias. Reuse the discovery
-cache. Show `usable`, `absent`, `rejected`, `unavailable` or `disabled`
-beside the ordinary result. A usable ticket means it passed validation
-and has a permitted path. It says nothing about reachability or a live
-Golem proof. Never dial, authenticate or probe a peer from `find`.
+The `endpoints` and `encryption` fields describe ya-relay. The optional
+lookup verifies the signed address for the requested ID, including an alias.
+The CLI preserves the UDP result if the additional lookup fails. An unknown
+node still fails the ordinary lookup.
 
-An empty result for a known node cannot distinguish an old relay from a
-peer without a ticket. Report `absent` unless the daemon has independent
-evidence. Preserve the ordinary lookup result when the optional lookup
-fails. Keep unknown-node errors distinct. Only display verified, filtered
-public path details on explicit request. Only an authenticated connection
-can establish an alias association for route reuse.
+| `iroh.status` | Meaning |
+| --- | --- |
+| `usable` | A verified ticket has an allowed path. A ping checks reachability. |
+| `absent` | The peer has no published ticket or the server lacks support. |
+| `rejected` | Ticket decoding, size, canonical encoding or the path check failed. |
+| `unavailable` | The optional lookup could not complete or verify the record. |
+| `disabled` | This daemon has no active Iroh runtime. |
 
 ## Inspect live traffic
 
 ### `net routes [<node-id>]`
 
-Show a bounded snapshot of local route decisions. Never trigger discovery,
-dial a peer, refresh caches or send a ping. This command explains a fallback
-even after the failed Iroh candidate has disappeared from `sessions`.
-
-```text
-Peer       Channel     Transport  Path    Active RPCs  Last decision
-0x34…fa    reliable    iroh       direct            7  reused
-0x34…fa    transfer    ya-relay   relay             1  channel policy
-0xb1…08    reliable    ya-relay   direct            0  Iroh dial timeout
-0x81…22    reliable    iroh       relay             2  authenticated
-```
-
-Group by local acting ID, requested remote ID and GSB channel. Keep aliases
-distinct. Include direction for incoming traffic. Store the last decision
-time, whether it came from an application or a diagnostic, and a bounded
-reason such as `ticket-absent`, `ticket-rejected`, `dial-timeout`,
-`auth-failed`, `backoff` or `channel-policy`. Preserve the original failure
-through backoff. Distinguish an idle historical decision from a live route.
-A forced probe must not overwrite the last automatic application decision.
-An empty result means no recorded traffic. To test reachability, use `ping`.
+The daemon retains up to 512 local decisions. It groups them by local and
+remote acting ID, channel, direction and whether the local operation was a
+diagnostic. A forced probe has a separate row from application traffic.
+The JSON field `decidedAt` records when the daemon selected the route.
+Compare `decision.path` with `currentPath`, which is null when there is no
+matching connection. A fallback reason can remain visible during retry
+backoff. An empty table means the daemon has no matching observations.
+Use `ping` to test reachability.
 
 ### `net sessions`, `net sockets` and `net list-neighbors`
 
-Show ya-relay sessions and authenticated Iroh connections in separate
-sections of the human session view. One Iroh row represents a connection,
-even when it carries many RPCs. Include the peer, current path, age, active
-RPC streams and selected-path RTT if available. A connection RTT is distinct
-from a GSB round trip. Do not invent a socket address for a relay URL.
-Retain the server row for ya-relay and distinguish it from a peer route.
-The existing session renderer puts `tx_total` in the inbound column and
-`rx_total` in the outbound column. Do not copy this mapping into new
-fields. Define `sentBytes` and `receivedBytes` from the daemon's perspective
-and test them with asymmetric traffic. Handle any legacy correction
-separately so historical counters do not silently change meaning.
+The human view has a ya-relay table and an Iroh table. One Iroh row
+represents one authenticated connection, even when it carries many RPCs.
+The selected-path RTT differs from a GSB round trip. Iroh byte counters
+cover framed GSB data in each direction and exclude control traffic.
+The extended JSON view uses `sentBytes` and `receivedBytes` from the daemon's
+perspective. Legacy JSON retains its historical inbound and outbound mapping.
 
-Keep `sockets` specific to virtual sockets and explain this in its help.
-QUIC streams have no corresponding virtual TCP port. Keep `list-neighbors`
-specific to ya-relay. Do not fan out into per-neighbour address lookups.
+`sockets` shows virtual sockets. QUIC streams have no corresponding virtual
+TCP port. `list-neighbors` uses ya-relay and does no per-peer ticket lookup.
 
 ## Probe and manage connections
 
 ### `net ping [<node-id>]` and `net connect <node-id>`
 
-Accept `--transport auto|iroh|ya-relay` on these two commands. The default
+Both commands accept `--transport auto|iroh|ya-relay`. The default
 is `auto`. An explicit transport applies to that operation only. It never
 changes daemon policy, bypasses authentication or creates a persistent
 route preference. A forced Iroh operation can still use ya-relay for
 discovery and an Iroh relay for QUIC. It must fail if the data operation
 cannot use Iroh.
 
-- **Ping** uses the existing remote `GsbRemotePing`. Run one Reliable
-  probe through the same router as normal calls. In auto mode also keep
-  the independent legacy UDP probe. Explicit transport probes measure only
-  the selected Reliable transport. Do not send duplicate Reliable probes.
-  Keep the current ten-second per-probe ceiling including setup. Report
-  end-to-end time, setup time, transport, path and fallback reason. A reused
-  connection has zero setup time. A timeout has no latency value.
-- **Without a node ID**, take a snapshot of connected peer identities from
-  both transports. Exclude the server, aliases duplicated under the same
-  acting identity and the local node. Use bounded concurrency. A forced
-  transport without a target only probes peers already on that transport.
-- **Connect** prepares and verifies the selected Reliable route. Reuse
-  the daemon's connection pool. Require the complete Golem handshake for
-  Iroh. For ya-relay, confirm the sender is connected rather than treating
-  a cached sender handle as evidence. Do not create a second virtual TCP
-  connection just to populate the output. Label the outcome `new` or
-  `reused`. Keep discovery metadata and route preparation results separate.
-  If metadata is missing, report that explicitly in the extended projection.
-  A legacy projection that cannot provide the requested node object must
-  return a metadata error. Keep any successfully established connection.
-- **Keep-alive** remains accepted with its current neighbourhood meaning.
-  The current hybrid handler ignores `Connect.keep`. Until neighbourhood
-  retention is implemented, warn explicitly on stderr when it is requested.
-  Do not reinterpret it as a QUIC timer, an unlimited pin or an automatic
-  redial after disconnect.
+- **Ping** sends one Reliable `GsbRemotePing` through the same router as
+  normal calls. Auto mode also sends an independent UDP probe. Each
+  probe has ten seconds, including setup. A timeout has no latency value.
+  An automatic probe can spend part of its setup time on Iroh discovery
+  before reusing a ya-relay session.
+- **Without a node ID**, ping takes a snapshot of connected peer identities
+  and runs up to eight probes concurrently. A forced transport limits this
+  list to peers on that transport.
+- **Connect** completes the Golem handshake for Iroh or connects a ya-relay
+  sender. It reports `new` or `reused`. The latter refers to the peer
+  session. The extended output can return `metadata: null` if the ordinary
+  node lookup fails after setup. The legacy output reports a metadata error
+  and leaves the new connection open.
+- **Keep-alive** remains accepted for compatibility. The hybrid daemon
+  ignores `--keep-alive` and the CLI prints a warning on stderr.
 
 For example, these two commands answer different questions.
 
@@ -223,64 +188,40 @@ rows illustrate separate invocations.
 
 ```text
 Peer       Reliable    Transport  Path     UDP      Fallback
-0x34…fa       8.4ms    iroh       direct   7.9ms    —
+0x34…fa       8.4ms    ya-relay   direct   7.9ms    ticket-absent
 0x19…b4      31.7ms    iroh       relay   29.1ms    —
 0xb1…08      82.4ms    ya-relay   direct  12.3ms    Iroh dial timeout
 ```
 
-In auto mode retain the existing ping convention of returning the table
-even when a measurement fails. Show the Reliable error independently of
-UDP success. In batch mode report failures per peer. Invalid arguments,
-daemon errors and a failed forced single-peer probe return nonzero.
-For a forced local target, report that local delivery cannot exercise
-the requested transport. Keep diagnostics on stderr in JSON mode.
+In auto mode a failed measurement still produces a table. Check the
+Reliable and UDP results separately. Batch mode reports failures per peer.
+A forced single-peer probe returns nonzero on failure, including when
+the target is local.
 
 ### `net disconnect <node-id>`
 
-By default, cancel pending dials and close the peer's Iroh connections
-and ya-relay sessions, including known authenticated aliases. Never close
-the shared endpoint, other peers or the relay server session. Resolve the
-scope from live verified bindings. A ticket alone cannot authorize closing
-other identities' connections.
-
-Increment the peer generation before cancellation. Discard late dial
-results, release affected stream permits and fail submitted calls without
-replay. Reset cached route choices for that peer. Make repeated disconnects
-idempotent. Return an error if either requested teardown fails. A future
-new RPC may reconnect. Disconnect does not block the peer permanently.
+Disconnect closes the peer's Iroh and ya-relay sessions and cancels
+pending dials. Only verified bindings can extend the scope to other
+aliases. The shared endpoint and relay server connection stay open.
+The router discards late dial results and clears cached decisions for
+this peer. A submitted call can fail without replay. A new call can
+reconnect. Repeating the command is safe.
 
 ## Compatibility and implementation
 
-The [CLI](../../core/net/src/cli.rs) and [daemon handlers](../../core/net/src/hybrid/cli.rs)
-communicate over [local GSB messages](../../core/model/src/net.rs).
-Use new message IDs under `/local/net` for transport-aware operations.
-Keep existing payloads and the [REST status projection](../../core/net/src/hybrid/rest_api.rs)
-stable. Keep the remote diagnostic message and public GSB addresses unchanged.
-
-- Bind the CLI handlers to the same router and a read-only snapshot of its
-  state. In [`start_network`](../../core/net/src/hybrid/service.rs) move
-  `cli::bind_service` after router construction. Carry observation
-  and forced selection as local per-call state. Do not put an override in a
-  remotely supplied address, a process-wide variable or a peer's message.
-- Preserve the old `GsbPing.tcp_ping` and `Connect.reliable_channel`
-  semantics for old clients with an explicit legacy path. The current
-  `cli_ping` uses `.service()`, which would otherwise silently become QUIC.
-  The existing disconnect handler must also close Iroh sessions.
-- An older daemon can serve legacy commands. Detect missing support with
-  a read-only capability check before an operation. Never retry a mutation
-  on a timeout. Use the old handler only on a definite missing capability,
-  never after an uncertain command result. Reject unsupported transport
-  overrides and new diagnostics clearly. In central mode report transport
-  diagnostics as unavailable.
+The [CLI](../../core/net/src/cli.rs) and [daemon](../../core/net/src/hybrid/cli.rs)
+use [local GSB messages](../../core/model/src/net.rs) under `/local/net`.
+Existing clients can still request the legacy ya-relay ping and connect
+operations. The [REST status projection](../../core/net/src/hybrid/rest_api.rs)
+and public GSB addresses are unchanged. A read-only capability check
+precedes transport selection. An older daemon can serve legacy commands
+but cannot accept a forced transport. The CLI does not retry mutations
+after a timeout.
 
 ### JSON output
 
-The global `--json` flag only changes rendering. The daemon must perform
-the same actions with or without it. Preserve scripts by keeping existing
-object fields, types and units. The [table formatter](../../utils/cli/src/table.rs)
-uses column headings as JSON keys. Render new JSON explicitly with
-[`CommandOutput::object`](../../utils/cli/src/cmd.rs) so human labels can
-change independently. Each successful invocation emits one JSON value.
+The global `--json` flag selects the output format. Each successful
+invocation emits one JSON value.
 
 | Command | Existing JSON projection | Extended output |
 | --- | --- | --- |
@@ -308,12 +249,11 @@ before sending the diagnostic request.
 
 The new fields use numeric milliseconds, JSON booleans and `null` for a
 missing measurement. Existing ping times remain formatted strings or
-`null`. Announce the additive ping change in the release notes. Scripts
-that use `ping (tcp)` to check general reachability should use
+`null`. Scripts that check general reachability should use
 `reliable.elapsedMs`. A script testing virtual TCP specifically can request
 `--transport ya-relay`.
 
-## CI checks
+## Validation checklist
 
 1. Snapshot all eight existing commands in plain and JSON modes against
    old and new daemons. Verify exact legacy key spelling, types and units.
@@ -322,9 +262,8 @@ that use `ping (tcp)` to check general reachability should use
 2. With no environment override, verify startup, acknowledgement and a
    successful automatic Iroh call. Test opt-out, feature absence, offline
    startup and an old server. Ensure passive commands cause no peer dials.
-3. Distinguish direct Iroh, relayed Iroh, direct ya-relay and forwarded
-   ya-relay. Migrate paths during a call. Verify the current path changes,
-   while the recorded decision and connection count remain stable.
+3. Distinguish relayed Iroh, direct ya-relay and forwarded ya-relay.
+   Verify that the daemon does not advertise direct Iroh IP addresses.
 4. Force each transport. Simulate a missing ticket, timeout and wrong
    identity. Check that a forced Iroh failure never reports a successful
    ya-relay ping. Run concurrent auto and forced probes to isolate overrides.
