@@ -5,8 +5,9 @@ authors = ["Golem Factory <contact@golem.network>"]
 edition = "2018"
 
 [dependencies]
-ya-core-model = { workspace = true, features = ["activity", "market"] }
+ya-core-model = { workspace = true, features = ["activity", "identity", "market", "net"] }
 ya-client-model = { workspace = true, features = ["sgx"] }
+ya-data-channel.workspace = true
 ya-net.workspace = true
 ya-persistence.workspace = true
 ya-service-api.workspace = true
@@ -35,7 +36,7 @@ rand.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["sync", "time"] }
 tokio-stream = "0.1.6"
 uuid = { version = "0.8", features = ["serde", "v4"] }
 structopt = "0.3.7"
@@ -43,6 +44,8 @@ async-stream = "0.3.5"
 
 [dev-dependencies]
 ya-sb-router = { workspace = true }
+# Keys that sign vouchers as the identity service does
+ya-data-channel = { workspace = true, features = ["testing"] }
 
 actix-rt = "2.7"
 

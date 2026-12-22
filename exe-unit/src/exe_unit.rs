@@ -456,9 +456,17 @@ impl<R: Runtime> Actor for ExeUnit<R> {
             .wait(ctx);
 
         let addr_ = addr.clone();
+        let endpoint = self.ctx.endpoint.clone();
         async move {
             addr.send(Initialize).await??;
+            // Its registration goes with the `Initialized` report.
+            if let Some(endpoint) = &endpoint {
+                endpoint.prepare().await;
+            }
             addr.send(SetState::from(State::Initialized)).await?;
+            if let Some(endpoint) = &endpoint {
+                endpoint.initialized();
+            }
             Ok::<_, Error>(())
         }
         .then(|result| async move {
@@ -499,6 +507,8 @@ pub struct ExeUnitContext {
     pub runtime_args: Vec<String>,
     pub acl: Acl,
     pub credentials: Option<Credentials>,
+    #[derivative(Debug = "ignore")]
+    pub endpoint: Option<crate::endpoint::ExeUnitEndpoint>,
     #[cfg(feature = "sgx")]
     #[derivative(Debug = "ignore")]
     pub crypto: crate::crypto::Crypto,

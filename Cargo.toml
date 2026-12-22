@@ -224,6 +224,7 @@ resolver = "1"
 members = [
   "agent/provider",
   "core/activity",
+  "core/data-channel",
   "core/gftp",
   "core/gsb-api",
   "core/identity",
@@ -333,6 +334,7 @@ ya-utils-process.path = "utils/process"
 ya-identity.path = "core/identity"
 ya-market.path = "core/market"
 ya-activity.path = "core/activity"
+ya-data-channel.path = "core/data-channel"
 ya-net.path = "core/net"
 ya-persistence.path = "core/persistence"
 ya-payment.path = "core/payment"

@@ -7,6 +7,7 @@ pub use service::{bind_broadcast_with_caller, broadcast, Net};
 
 mod bcast;
 pub mod central;
+pub mod exeunit_endpoint;
 pub mod hybrid;
 mod service;
 

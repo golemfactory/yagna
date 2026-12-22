@@ -69,9 +69,18 @@ impl<R: Runtime> Handler<SetState> for ExeUnit<R> {
             activity::StatePair(activity::State::Initialized, None) => self.ctx.credentials.clone(),
             _ => None,
         };
-        let fut = report(
-            self.ctx.report_url.clone().unwrap(),
-            SetActivityState::new(
+        // The ExeUnit's endpoint, registered before this report.
+        let endpoint_registration = match &update.state {
+            activity::StatePair(activity::State::Initialized, None) => self
+                .ctx
+                .endpoint
+                .as_ref()
+                .and_then(|e| e.take_registration()),
+            _ => None,
+        };
+        let msg = SetActivityState {
+            endpoint_registration,
+            ..SetActivityState::new(
                 self.ctx.activity_id.clone().unwrap(),
                 activity::ActivityState {
                     state: update.state,
@@ -79,8 +88,9 @@ impl<R: Runtime> Handler<SetState> for ExeUnit<R> {
                     error_message: None,
                 },
                 credentials,
-            ),
-        );
+            )
+        };
+        let fut = report(self.ctx.report_url.clone().unwrap(), msg);
 
         ActorResponse::r#async(
             async move {

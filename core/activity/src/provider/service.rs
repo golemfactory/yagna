@@ -28,6 +28,7 @@ use crate::common::{
 use crate::dao::*;
 use crate::db::models::ActivityEventType;
 use crate::error::Error;
+use crate::exeunit_endpoint;
 use crate::TrackerRef;
 
 const INACTIVITY_LIMIT_SECONDS_ENV_VAR: &str = "INACTIVITY_LIMIT_SECONDS";
@@ -224,6 +225,7 @@ async fn create_activity_gsb(
     )
     .await
     .inspect_err(|_e| {
+        exeunit_endpoint::forget(&activity_id);
         tokio::task::spawn_local(enqueue_destroy_evt(
             db.clone(),
             tracker.clone(),
@@ -238,12 +240,14 @@ async fn create_activity_gsb(
     );
     counter!("activity.provider.created", 1);
 
-    Ok(if credentials.is_none() {
+    let endpoint = exeunit_endpoint::take_offer(&activity_id);
+    Ok(if credentials.is_none() && endpoint.is_none() {
         activity::CreateResponseCompat::ActivityId(activity_id)
     } else {
         activity::CreateResponse {
             activity_id,
             credentials,
+            endpoint,
         }
         .into()
     })
@@ -558,6 +562,11 @@ mod local {
                 .await
                 .map_err(Error::from)?;
         }
+        exeunit_endpoint::on_state(
+            &msg.activity_id,
+            msg.state.state.0,
+            msg.endpoint_registration.as_deref(),
+        );
         let _ = tracker
             .update_state(msg.activity_id.clone(), msg.state.state.0)
             .await;

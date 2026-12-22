@@ -1,0 +1,48 @@
+[package]
+name = "ya-data-channel"
+version = "0.1.0"
+authors = ["Golem Factory <contact@golem.network>"]
+edition = "2021"
+description = "Direct iroh link between the requestor's yagna and an ExeUnit"
+license = "GPL-3.0"
+
+[dependencies]
+# No default features: in particular not `portmapper`, the link never maps
+# ports on the user's router; the endpoints also switch port mapping off at
+# runtime.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "metrics"] }
+iroh-tickets = "1.0.0"
+# PEM parsing of the relay CA (already in the tree through rustls)
+rustls-pki-types = { version = "1", features = ["std"] }
+# The interfaces and their addresses, as iroh sees them
+netwatch = "0.20"
+# Recovery of the voucher's signer, as yagna's identity service signs
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.12"
+sha2 = "0.11"
+ya-client-model = { workspace = true }
+# GSB frames of the ExeUnit endpoint's calls, as yagna's net writes them
+ya-sb-proto = { workspace = true }
+ya-service-bus = { workspace = true }
+prost = "0.10"
+
+futures = "0.3"
+log = "0.4"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "1.0"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[features]
+# `voucher::testing`: keys that sign as yagna's identity service, for the
+# tests of other crates.
+testing = []
+
+[dev-dependencies]
+env_logger = "0.7"
+# The signature format of yagna's identity service
+ethsign = "0.9"
+
+[lints]
+workspace = true

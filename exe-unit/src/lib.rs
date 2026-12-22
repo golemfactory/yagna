@@ -39,6 +39,7 @@ pub mod service;
 pub mod state;
 
 mod dns;
+mod endpoint;
 mod exe_unit;
 
 pub use exe_unit::{report, ExeUnit, ExeUnitContext, FinishNotifier, RuntimeRef};
@@ -316,6 +317,7 @@ pub struct ExeUnitConfig {
 // Mut is necessary in case of sgx compilation :(((((
 #[allow(unused_mut)]
 pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<RuntimeProcess>>> {
+    let started = std::time::Instant::now();
     let args = config.args;
     if !args.agreement.exists() {
         bail!(
@@ -366,6 +368,14 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
     log::info!("Manifest-enabled features: {:?}", manifest_ctx.features());
     log::info!("User-provided payload: {:?}", agreement.task_package);
 
+    let endpoint = endpoint::ExeUnitEndpoint::start(
+        config.service_id.clone(),
+        config.report_url.clone(),
+        agreement.inner.requestor_id().ok(),
+        agreement.inner.provider_id().ok(),
+        started,
+    );
+
     let ctx = ExeUnitContext {
         supervise: Supervision {
             hardware: config.supervise.hardware,
@@ -380,6 +390,7 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
         runtime_args: config.runtime_args,
         acl,
         credentials: None,
+        endpoint,
         #[cfg(feature = "sgx")]
         crypto: init_crypto(
             config.sec_key.replace("<hidden>".into()),
@@ -389,12 +400,18 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
 
     log::debug!("ExeUnitContext args: {:?}", ctx);
 
+    let calls_endpoint = ctx.endpoint.clone();
     let counters = service::counters::build(&ctx, Some(1000), ctx.supervise.hardware).start();
     let transfers = TransferService::new((&ctx).into()).start();
     let runtime = RuntimeProcess::new(&ctx, config.binary).start();
     let exe_unit = ExeUnit::new(ctx, counters, transfers, runtime).start();
     let signals = SignalMonitor::new(exe_unit.clone()).start();
     exe_unit.send(Register(signals)).await?;
+    if let Some(endpoint) = calls_endpoint {
+        exe_unit
+            .send(Register(endpoint::EndpointService(endpoint).start()))
+            .await?;
+    }
 
     Ok(exe_unit)
 }

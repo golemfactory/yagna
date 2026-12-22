@@ -21,6 +21,7 @@ use ya_service_bus::{timeout::IntoTimeoutFuture, RpcEndpoint};
 
 use crate::common::*;
 use crate::dao::ActivityDao;
+use crate::exeunit_endpoint;
 use crate::{error::Error, Result};
 
 pub fn extend_web_scope(scope: actix_web::Scope) -> actix_web::Scope {
@@ -102,6 +103,7 @@ async fn create_activity(
     db.as_dao::<ActivityDao>()
         .create_if_not_exists(create_resp.activity_id(), agreement_id)
         .await?;
+    exeunit_endpoint::on_created(&agreement, &create_resp).await;
 
     let create_result = CreateActivityResult {
         activity_id: create_resp.activity_id().into(),
@@ -137,10 +139,13 @@ async fn destroy_activity(
         agreement_id: agreement.agreement_id.clone(),
         timeout: query.timeout,
     };
-    agreement_provider_service(&id, &agreement)?
+    let destroyed = agreement_provider_service(&id, &agreement)?
         .send(msg)
         .timeout(timeout_margin(query.timeout)?)
-        .await???;
+        .await;
+    // Also when the destroy failed: the activity is over for us.
+    exeunit_endpoint::revoke(&path.activity_id).await;
+    destroyed???;
 
     set_persisted_state(
         &db,

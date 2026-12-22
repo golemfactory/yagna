@@ -90,6 +90,24 @@ pub(crate) fn encode_reply(reply: ya_sb_proto::CallReply) -> anyhow::Result<Vec<
     Ok(encode_message(GsbMessage::CallReply(reply))?)
 }
 
+/// A reply from the network as the local bus handler gets it: the data of
+/// an answer, an error as its whole encoded reply (`decode_reply` makes it
+/// an error again); and whether it ends the call.
+pub(crate) fn reply_chunk(reply: ya_sb_proto::CallReply) -> anyhow::Result<(ResponseChunk, bool)> {
+    let full = reply.reply_type == ya_sb_proto::CallReplyType::Full as i32;
+    let data = if reply.code == CallReplyCode::CallReplyOk as i32 {
+        reply.data
+    } else {
+        encode_reply(reply)?
+    };
+    let chunk = if full {
+        ResponseChunk::Full(data)
+    } else {
+        ResponseChunk::Part(data)
+    };
+    Ok((chunk, full))
+}
+
 pub(crate) fn encode_error(
     request_id: impl ToString,
     error: impl ToString,

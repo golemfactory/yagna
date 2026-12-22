@@ -17,7 +17,9 @@ packet-trace-enable = [
 
 [dependencies]
 ya-client-model.workspace = true
-ya-core-model = { workspace = true, features = ["net", "identity"] }
+ya-core-model = { workspace = true, features = ["activity", "identity", "market", "net"] }
+# The ExeUnits' own endpoints: settings, and the requestor's links to them
+ya-data-channel.workspace = true
 
 ya-relay-client = { workspace = true }
 
@@ -42,7 +44,7 @@ serde_json = "1.0"
 structopt = "0.3"
 strum = { workspace = true }
 thiserror = "1.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1.8"
 
 bytes = { version = "1" }
@@ -54,8 +56,12 @@ rand = { version = "0.7" }
 regex = { workspace = true }
 
 [dev-dependencies]
+# Keys that sign vouchers as the identity service does
+ya-data-channel = { workspace = true, features = ["testing"] }
 ya-sb-proto = { workspace = true }
 ya-sb-router = { workspace = true }
+
+actix-rt = "2.7"
 
 env_logger = "0.7"
 serde = "1.0"

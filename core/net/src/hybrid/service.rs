@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as AnyhowContext};
 use ethsign::PublicKey;
 use futures::channel::{mpsc, oneshot};
+use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, SinkExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use metrics::counter;
@@ -156,12 +157,7 @@ pub async fn start_network(
     let state = State::new(ids, services);
 
     // outbound traffic
-    let net_handler = || {
-        move |_: &str, addr: &str| match parse_net_to_addr(addr) {
-            Ok((to, addr)) => Ok((default_id, to, addr)),
-            Err(err) => anyhow::bail!("invalid address: {}", err),
-        }
-    };
+    let net_handler = || net_resolver(default_id);
 
     {
         let client = client.clone();
@@ -178,6 +174,9 @@ pub async fn start_network(
             },
         );
     }
+
+    // For the ExeUnits' own endpoints, apart from this net.
+    crate::exeunit_endpoint::bind_gsb();
 
     bind_local_bus(
         client.clone(),
@@ -201,17 +200,7 @@ pub async fn start_network(
         net_handler(),
     );
 
-    let from_handler = || {
-        let state_from = state.clone();
-        move |_: &str, addr: &str| {
-            let (from, to, addr) =
-                parse_from_to_addr(addr).map_err(|e| anyhow::anyhow!("invalid address: {}", e))?;
-            if !state_from.inner.borrow().ids.contains(&from) {
-                anyhow::bail!("Trying to send message from unknown identity: {}", from);
-            }
-            Ok((from, to, addr))
-        }
-    };
+    let from_handler = || from_resolver(state.clone());
 
     bind_local_bus(
         client.clone(),
@@ -249,6 +238,30 @@ pub async fn start_network(
     }
 
     Ok(())
+}
+
+/// `/net/<to>/...`: from the default identity.
+fn net_resolver(
+    default_id: NodeId,
+) -> impl Fn(&str, &str) -> anyhow::Result<(NodeId, NodeId, String)> {
+    move |_: &str, addr: &str| match parse_net_to_addr(addr) {
+        Ok((to, addr)) => Ok((default_id, to, addr)),
+        Err(err) => anyhow::bail!("invalid address: {}", err),
+    }
+}
+
+/// `/from/<from>/to/<to>/...`: from one of our identities.
+fn from_resolver(
+    state_from: State,
+) -> impl Fn(&str, &str) -> anyhow::Result<(NodeId, NodeId, String)> {
+    move |_: &str, addr: &str| {
+        let (from, to, addr) =
+            parse_from_to_addr(addr).map_err(|e| anyhow::anyhow!("invalid address: {}", e))?;
+        if !state_from.inner.borrow().ids.contains(&from) {
+            anyhow::bail!("Trying to send message from unknown identity: {}", from);
+        }
+        Ok((from, to, addr))
+    }
 }
 
 async fn build_client(
@@ -332,13 +345,14 @@ async fn resolve_relay_addr(config: &Config) -> anyhow::Result<SocketAddr> {
     Ok(socket)
 }
 
-fn bind_local_bus<F>(
-    base_client: Client,
+fn bind_local_bus<E, F>(
+    base_client: E,
     address: &'static str,
     state: State,
     transport: TransportType,
     resolver: F,
 ) where
+    E: Egress + Clone + 'static,
     F: Fn(&str, &str) -> anyhow::Result<(NodeId, NodeId, String)> + 'static,
 {
     let resolver = Rc::new(resolver);
@@ -368,15 +382,7 @@ fn bind_local_bus<F>(
             if is_local_dest {
                 push_bus_to_local(caller_id, addr, msg, &state_);
             } else {
-                push_bus_to_net(
-                    client.clone(),
-                    caller_id,
-                    remote_id,
-                    address,
-                    msg,
-                    &state_,
-                    transport,
-                );
+                client.push(caller_id, remote_id, address, msg, &state_, transport);
             }
 
             None
@@ -386,14 +392,8 @@ fn bind_local_bus<F>(
                 forward_bus_to_local(caller_id, address.as_str(), msg, &state_, tx);
                 rx
             } else {
-                forward_bus_to_net(
-                    client.clone(),
-                    caller_id,
-                    remote_id,
-                    address,
-                    msg,
-                    &state_,
-                    transport,
+                forward_remote(
+                    &client, caller_id, remote_id, address, msg, &state_, transport,
                 )
             };
 
@@ -443,15 +443,7 @@ fn bind_local_bus<F>(
             if is_local_dest {
                 push_bus_to_local(caller_id, addr, msg, &state);
             } else {
-                push_bus_to_net(
-                    client.clone(),
-                    caller_id,
-                    remote_id,
-                    address,
-                    msg,
-                    &state,
-                    transport,
-                );
+                client.push(caller_id, remote_id, address, msg, &state, transport);
             }
             futures::stream::empty().left_stream()
         } else {
@@ -460,14 +452,8 @@ fn bind_local_bus<F>(
                 forward_bus_to_local(caller_id, addr, msg, &state, tx);
                 rx
             } else {
-                forward_bus_to_net(
-                    client.clone(),
-                    caller_id,
-                    remote_id,
-                    address,
-                    msg,
-                    &state,
-                    transport,
+                forward_remote(
+                    &client, caller_id, remote_id, address, msg, &state, transport,
                 )
             };
             rx.right_stream()
@@ -690,6 +676,108 @@ fn push_bus_to_net(
             }
         };
     });
+}
+
+/// Where the local bus handlers send calls for other nodes: the relay
+/// client, or a stand-in in tests ([`loopback`]).
+trait Egress {
+    fn forward(
+        &self,
+        caller_id: NodeId,
+        remote_id: NodeId,
+        address: String,
+        msg: &[u8],
+        state: &State,
+        transport: TransportType,
+    ) -> BusReceiver;
+
+    fn push(
+        &self,
+        caller_id: NodeId,
+        remote_id: NodeId,
+        address: String,
+        msg: &[u8],
+        state: &State,
+        transport: TransportType,
+    );
+
+    /// Whether the session to `remote_id` is a direct (p2p) one, not one
+    /// through the relay server.
+    fn is_p2p(&self, remote_id: NodeId) -> LocalBoxFuture<'static, bool>;
+}
+
+impl Egress for Client {
+    fn forward(
+        &self,
+        caller_id: NodeId,
+        remote_id: NodeId,
+        address: String,
+        msg: &[u8],
+        state: &State,
+        transport: TransportType,
+    ) -> BusReceiver {
+        forward_bus_to_net(
+            self.clone(),
+            caller_id,
+            remote_id,
+            address,
+            msg,
+            state,
+            transport,
+        )
+    }
+
+    fn push(
+        &self,
+        caller_id: NodeId,
+        remote_id: NodeId,
+        address: String,
+        msg: &[u8],
+        state: &State,
+        transport: TransportType,
+    ) {
+        push_bus_to_net(
+            self.clone(),
+            caller_id,
+            remote_id,
+            address,
+            msg,
+            state,
+            transport,
+        )
+    }
+
+    fn is_p2p(&self, remote_id: NodeId) -> LocalBoxFuture<'static, bool> {
+        let client = self.clone();
+        async move { client.is_p2p(remote_id).await }.boxed_local()
+    }
+}
+
+/// A call to another node. One of the calls of an activity whose ExeUnit
+/// endpoint we have a link to may go there ([`crate::exeunit_endpoint`]);
+/// everything else goes to `egress` as before.
+fn forward_remote<E: Egress + Clone + 'static>(
+    egress: &E,
+    caller_id: NodeId,
+    remote_id: NodeId,
+    address: String,
+    msg: &[u8],
+    state: &State,
+    transport: TransportType,
+) -> BusReceiver {
+    let Some(link) = crate::exeunit_endpoint::link_for(caller_id, remote_id, &address) else {
+        return egress.forward(caller_id, remote_id, address, msg, state, transport);
+    };
+    let is_p2p = {
+        let egress = egress.clone();
+        move || egress.is_p2p(remote_id)
+    };
+    let old_path = {
+        let (egress, state, msg) = (egress.clone(), state.clone(), msg.to_vec());
+        let address = address.clone();
+        move || egress.forward(caller_id, remote_id, address, &msg, &state, transport)
+    };
+    link.forward(address, msg, is_p2p, old_path)
 }
 
 /// Forward broadcast messages from the local bus to the network
@@ -969,14 +1057,10 @@ async fn handle_request(
 
     let address = request.address;
     let request_id = request.request_id;
-    let request_id_chain = request_id.clone();
     let request_id_filter = request_id.clone();
     let request_id_sent = request_id.clone();
 
     log::debug!("Handle request {request_id} to {address} from {remote_id}");
-
-    let eos = Rc::new(AtomicBool::new(false));
-    let eos_map = eos.clone();
 
     let stream = match state.get_public_service(address.as_str()) {
         Some(address) => {
@@ -988,32 +1072,8 @@ async fn handle_request(
             let err = Error::GsbBadRequest(format!("Unknown address: {address}"));
             futures::stream::once(futures::future::err(err)).right_stream()
         }
-    }
-    .map(move |result| match result {
-        Ok(chunk) => match chunk {
-            ResponseChunk::Full(v) => {
-                eos_map.store(true, Relaxed);
-                match codec::decode_reply(v) {
-                    Ok(v) => codec::reply_ok(request_id.clone(), ResponseChunk::Full(v)),
-                    Err(err) => codec::reply_err(request_id.clone(), err),
-                }
-            }
-            chunk => codec::reply_ok(request_id.clone(), chunk),
-        },
-        Err(err) => {
-            eos_map.store(true, Relaxed);
-            codec::reply_err(request_id.clone(), err)
-        }
-    })
-    .chain(futures::stream::poll_fn(move |_| {
-        if eos.load(Relaxed) {
-            Poll::Ready(None)
-        } else {
-            eos.store(true, Relaxed);
-            Poll::Ready(Some(codec::reply_eos(request_id_chain.clone())))
-        }
-    }))
-    .filter_map(move |reply| {
+    };
+    let stream = reply_messages(request_id, stream).filter_map(move |reply| {
         let filtered = match codec::encode_message(reply) {
             Ok(vec) => {
                 log::debug!(
@@ -1051,6 +1111,44 @@ async fn handle_request(
     );
 
     Ok(())
+}
+
+/// The replies to a request from the network, from the results of its call
+/// on the local bus: an error ends the call, and a call that ends without a
+/// full reply gets an empty one.
+fn reply_messages(
+    request_id: String,
+    results: impl Stream<Item = Result<ResponseChunk, Error>>,
+) -> impl Stream<Item = GsbMessage> {
+    let request_id_chain = request_id.clone();
+    let eos = Rc::new(AtomicBool::new(false));
+    let eos_map = eos.clone();
+
+    results
+        .map(move |result| match result {
+            Ok(chunk) => match chunk {
+                ResponseChunk::Full(v) => {
+                    eos_map.store(true, Relaxed);
+                    match codec::decode_reply(v) {
+                        Ok(v) => codec::reply_ok(request_id.clone(), ResponseChunk::Full(v)),
+                        Err(err) => codec::reply_err(request_id.clone(), err),
+                    }
+                }
+                chunk => codec::reply_ok(request_id.clone(), chunk),
+            },
+            Err(err) => {
+                eos_map.store(true, Relaxed);
+                codec::reply_err(request_id.clone(), err)
+            }
+        })
+        .chain(futures::stream::poll_fn(move |_| {
+            if eos.load(Relaxed) {
+                Poll::Ready(None)
+            } else {
+                eos.store(true, Relaxed);
+                Poll::Ready(Some(codec::reply_eos(request_id_chain.clone())))
+            }
+        }))
 }
 
 /// Forward replies from the network to the local bus
@@ -1095,18 +1193,9 @@ async fn handle_reply(
     };
 
     let request_id = reply.request_id.clone();
-    let data = if reply.code == CallReplyCode::CallReplyOk as i32 {
-        reply.data
-    } else {
-        codec::encode_reply(reply).context("Unable to encode reply {request_id}")?
-    };
+    let (chunk, _) = codec::reply_chunk(reply).context("Unable to encode reply {request_id}")?;
 
     tokio::task::spawn_local(async move {
-        let chunk = if full {
-            ResponseChunk::Full(data)
-        } else {
-            ResponseChunk::Part(data)
-        };
         if request.tx.send(chunk).await.is_err() {
             log::debug!("Failed to forward reply {request_id}: channel closed");
         }
@@ -1496,6 +1585,149 @@ pub async fn send_bcast_new_neighbour() {
         log::debug!("Broadcasting new neighbour notification.");
         if let Err(e) = broadcast(node_id, NewNeighbour {}).await {
             log::error!("Error broadcasting new neighbour: {e}");
+        }
+    }
+}
+
+/// A stand-in for the relay client, for tests of what goes through the net
+/// without a network: the other node is this process. A call reaches the
+/// `/public` services here as the other node's net delivers it
+/// (`handle_request`), and its replies come back as frames, which this
+/// node's net hands on as it does with replies from the network
+/// (`handle_reply`). Not authenticated, not encrypted, no relay server.
+pub mod loopback {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// What went this way.
+    #[derive(Clone, Default)]
+    pub struct Loopback {
+        calls: Rc<RefCell<Vec<String>>>,
+        p2p: Rc<Cell<bool>>,
+    }
+
+    impl Loopback {
+        /// The addresses of the calls and pushes that went this way.
+        pub fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+
+        /// What the net says about its session to any other node: direct
+        /// (p2p) or through the relay server (the default).
+        pub fn set_p2p(&self, p2p: bool) {
+            self.p2p.set(p2p);
+        }
+    }
+
+    /// The other node's net, with `remote_id` its only identity.
+    fn remote_state(remote_id: NodeId) -> State {
+        let services = [
+            net::net_service(remote_id),
+            net::net_transfer_service(remote_id),
+            net::net_service_udp(remote_id),
+        ];
+        State::new([remote_id], services.iter().cloned().collect())
+    }
+
+    impl Egress for Loopback {
+        fn forward(
+            &self,
+            caller_id: NodeId,
+            remote_id: NodeId,
+            address: String,
+            msg: &[u8],
+            _: &State,
+            _: TransportType,
+        ) -> BusReceiver {
+            self.calls.borrow_mut().push(address.clone());
+            let results = match remote_state(remote_id).get_public_service(&address) {
+                Some(public) => {
+                    local_bus::call_stream(&public, &caller_id.to_string(), msg).left_stream()
+                }
+                None => {
+                    let err = Error::GsbBadRequest(format!("Unknown address: {address}"));
+                    futures::stream::once(futures::future::err(err)).right_stream()
+                }
+            };
+            let mut replies = reply_messages(gen_id().to_string(), results).boxed_local();
+            let (mut tx, rx) = mpsc::channel(1);
+            tokio::task::spawn_local(async move {
+                while let Some(reply) = replies.next().await {
+                    // Over the wire and back.
+                    let frame = codec::encode_message(reply).ok();
+                    let reply = match frame.map(|f| codec::decode_message(&f)) {
+                        Some(Ok(Some(GsbMessage::CallReply(reply)))) => reply,
+                        _ => break,
+                    };
+                    let Ok((chunk, full)) = codec::reply_chunk(reply) else {
+                        break;
+                    };
+                    if tx.send(chunk).await.is_err() || full {
+                        break;
+                    }
+                }
+            });
+            rx
+        }
+
+        fn push(
+            &self,
+            caller_id: NodeId,
+            remote_id: NodeId,
+            address: String,
+            msg: &[u8],
+            _: &State,
+            _: TransportType,
+        ) {
+            self.calls.borrow_mut().push(address.clone());
+            if let Some(public) = remote_state(remote_id).get_public_service(&address) {
+                let push = local_bus::push(&public, &caller_id.to_string(), msg);
+                tokio::task::spawn_local(async move {
+                    let _ = push.await;
+                });
+            }
+        }
+
+        fn is_p2p(&self, _: NodeId) -> LocalBoxFuture<'static, bool> {
+            futures::future::ready(self.p2p.get()).boxed_local()
+        }
+    }
+
+    /// Binds the net's handlers of calls to other nodes (`/net/<to>`,
+    /// `/from/<from>/to/<to>` and their `/transfer` forms) as the net does,
+    /// with `loopback` for the relay client. `ids[0]` is the default
+    /// identity.
+    pub fn bind(ids: Vec<NodeId>, loopback: Loopback) {
+        let default_id = ids[0];
+        let state = State::new(ids, HashSet::new());
+        let routes = [
+            (net::BUS_ID, TransportType::Reliable),
+            (net::BUS_ID_TRANSFER, TransportType::Transfer),
+        ];
+        for (address, transport) in routes {
+            let resolver = net_resolver(default_id);
+            bind_local_bus(
+                loopback.clone(),
+                address,
+                state.clone(),
+                transport,
+                resolver,
+            );
+        }
+        let routes = [
+            ("/from", TransportType::Reliable),
+            ("/transfer/from", TransportType::Transfer),
+        ];
+        for (address, transport) in routes {
+            let resolver = from_resolver(state.clone());
+            bind_local_bus(
+                loopback.clone(),
+                address,
+                state.clone(),
+                transport,
+                resolver,
+            );
         }
     }
 }
