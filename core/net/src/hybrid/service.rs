@@ -49,7 +49,10 @@ use crate::hybrid::crypto::IdentityCryptoProvider;
 use crate::service::NET_TYPE;
 use crate::{broadcast, NetType};
 
-type BusSender = mpsc::Sender<ResponseChunk>;
+use super::transport::{Active, Frame, RouteBook, Router};
+use ya_core_model::net::local::TransportChoice;
+
+pub(super) type BusSender = mpsc::Sender<ResponseChunk>;
 type BusReceiver = mpsc::Receiver<ResponseChunk>;
 type NetSender = mpsc::Sender<Payload>;
 type NetSinkKind = ForwardSender;
@@ -142,16 +145,10 @@ pub async fn start_network(
 
     let broadcast_size = (config.broadcast_size, config.pub_broadcast_size);
     let crypto = IdentityCryptoProvider::new(default_id);
-    let client = build_client(config, crypto.clone()).await?;
+    let (client, _server) = build_client(config, crypto.clone()).await?;
 
     #[cfg(feature = "iroh")]
     let relays = super::iroh::RelayDiscovery::start(Config::iroh_enabled());
-    super::cli::bind_service(
-        client.clone(),
-        #[cfg(feature = "iroh")]
-        relays,
-    );
-
     let receiver = client.clone().forward_receiver().await.unwrap();
     let mut services: HashSet<_> = Default::default();
     ids.iter().for_each(|id| {
@@ -160,6 +157,29 @@ pub async fn start_network(
         services.insert(net::net_transfer_service(id));
     });
     let state = State::new(ids, services);
+
+    #[cfg(feature = "iroh")]
+    let iroh = Config::iroh_enabled().then(|| {
+        super::iroh::Runtime::new(
+            client.clone(),
+            _server,
+            crypto.clone(),
+            state.clone(),
+            state.book.clone(),
+            relays.clone(),
+        )
+    });
+    let router = Router::new(
+        client.clone(),
+        state.clone(),
+        #[cfg(feature = "iroh")]
+        iroh.clone(),
+    );
+    super::cli::bind_service(
+        router.clone(),
+        #[cfg(feature = "iroh")]
+        relays,
+    );
 
     // outbound traffic
     let net_handler = || {
@@ -171,11 +191,19 @@ pub async fn start_network(
 
     {
         let client = client.clone();
+        #[cfg(feature = "iroh")]
+        let shutdown_iroh = iroh.clone();
         typed::bind(
             ya_core_model::net::local::BUS_ID,
             move |_: ya_core_model::net::local::Shutdown| {
                 let mut client = client.clone();
+                #[cfg(feature = "iroh")]
+                let runtime = shutdown_iroh.clone();
                 async move {
+                    #[cfg(feature = "iroh")]
+                    if let Some(runtime) = runtime {
+                        runtime.shutdown().await;
+                    }
                     client
                         .shutdown()
                         .map_err(|e| GenericNetError(e.to_string()))
@@ -186,21 +214,21 @@ pub async fn start_network(
     }
 
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         net::BUS_ID_UDP,
         state.clone(),
         TransportType::Unreliable,
         net_handler(),
     );
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         net::BUS_ID,
         state.clone(),
         TransportType::Reliable,
         net_handler(),
     );
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         net::BUS_ID_TRANSFER,
         state.clone(),
         TransportType::Transfer,
@@ -220,21 +248,21 @@ pub async fn start_network(
     };
 
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         "/from",
         state.clone(),
         TransportType::Reliable,
         from_handler(),
     );
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         "/udp/from",
         state.clone(),
         TransportType::Unreliable,
         from_handler(),
     );
     bind_local_bus(
-        client.clone(),
+        router.clone(),
         "/transfer/from",
         state.clone(),
         TransportType::Transfer,
@@ -244,8 +272,18 @@ pub async fn start_network(
     tokio::task::spawn_local(forward_handler(client.clone(), receiver, state.clone()));
 
     bind_broadcast_handlers(client.clone(), broadcast_size);
-    bind_identity_event_handler(client.clone(), crypto).await;
+    let _subscribed = bind_identity_event_handler(
+        client.clone(),
+        crypto,
+        #[cfg(feature = "iroh")]
+        iroh.clone(),
+    )
+    .await;
     bind_neighbourhood_bcast(client.clone()).await?;
+    #[cfg(feature = "iroh")]
+    if let Some(runtime) = iroh {
+        runtime.start(_subscribed);
+    }
 
     if let Some(address) = client.public_addr().await {
         log::info!("Public address: {}", address);
@@ -260,20 +298,21 @@ pub async fn start_network(
 async fn build_client(
     config: Arc<Config>,
     crypto: impl CryptoProvider + 'static,
-) -> anyhow::Result<Client> {
+) -> anyhow::Result<(Client, SocketAddr)> {
     let addr = resolve_relay_addr(&config)
         .await
         .map_err(|e| anyhow!("Resolving hybrid NET relay server failed. Error: {}", e))?;
     let url = Url::parse(&format!("udp://{addr}"))?;
 
-    ClientBuilder::from_url(url)
+    let client = ClientBuilder::from_url(url)
         .crypto(crypto)
         .listen(config.bind_url.clone())
         .expire_session_after(config.session_expiration)
         .session_request_timeout(config.session_request_timeout)
         .connect(FailFast::No)
         .build()
-        .await
+        .await?;
+    Ok((client, addr))
 }
 
 struct RetryArgs {
@@ -339,7 +378,7 @@ async fn resolve_relay_addr(config: &Config) -> anyhow::Result<SocketAddr> {
 }
 
 fn bind_local_bus<F>(
-    base_client: Client,
+    base_client: Router,
     address: &'static str,
     state: State,
     transport: TransportType,
@@ -380,7 +419,6 @@ fn bind_local_bus<F>(
                     remote_id,
                     address,
                     msg,
-                    &state_,
                     transport,
                 );
             }
@@ -398,7 +436,6 @@ fn bind_local_bus<F>(
                     remote_id,
                     address,
                     msg,
-                    &state_,
                     transport,
                 )
             };
@@ -455,7 +492,6 @@ fn bind_local_bus<F>(
                     remote_id,
                     address,
                     msg,
-                    &state,
                     transport,
                 );
             }
@@ -472,7 +508,6 @@ fn bind_local_bus<F>(
                     remote_id,
                     address,
                     msg,
-                    &state,
                     transport,
                 )
             };
@@ -508,13 +543,21 @@ fn bind_local_bus<F>(
 }
 
 /// Handle identity changes
-async fn bind_identity_event_handler(client: Client, crypto: IdentityCryptoProvider) {
+async fn bind_identity_event_handler(
+    client: Client,
+    crypto: IdentityCryptoProvider,
+    #[cfg(feature = "iroh")] runtime: Option<super::iroh::Runtime>,
+) -> bool {
     let endpoint = format!("{}/id", net::BUS_ID);
 
     typed::bind(endpoint.as_str(), move |event: IdentityEvent| {
         log::debug!("Identity event received: {:?}", event);
 
         crypto.reset_alias_cache();
+        #[cfg(feature = "iroh")]
+        if let Some(runtime) = &runtime {
+            runtime.identity_changed();
+        }
         let client = client.clone();
 
         async move {
@@ -533,8 +576,9 @@ async fn bind_identity_event_handler(client: Client, crypto: IdentityCryptoProvi
     {
         Err(e) => log::warn!("Identity event subscription failed: {}", e),
         Ok(Err(e)) => log::warn!("Identity event subscription failed: {}", e),
-        Ok(_) => log::debug!("Successfully subscribed to identity events"),
+        Ok(_) => return true,
     }
+    false
 }
 
 /// Forward requests from and to the local bus
@@ -579,16 +623,15 @@ fn push_bus_to_local(caller: NodeId, addr: &str, data: &[u8], state: &State) {
 
 /// Forward requests from local bus to the network
 fn forward_bus_to_net(
-    client: Client,
+    router: Router,
     caller_id: NodeId,
     remote_id: NodeId,
     address: impl ToString,
     msg: &[u8],
-    state: &State,
     transport: TransportType,
 ) -> BusReceiver {
     let address = address.to_string();
-    let state = state.clone();
+
     let request_id = gen_id().to_string();
 
     ya_packet_trace::packet_trace_maybe!("net::forward_bus_to_net", {
@@ -611,51 +654,37 @@ fn forward_bus_to_net(
         }
     };
 
-    let request = Request {
-        caller_id,
-        remote_id,
-        address: address.clone(),
-        tx: tx.clone(),
-    };
-    {
-        let mut inner = state.inner.borrow_mut();
-        inner.requests.insert(request_id.clone(), request);
-    }
-
     tokio::task::spawn_local(async move {
-        log::debug!(
-            "Local bus handler ({caller_id} -> {remote_id}), address: {address}, id: {request_id} -> send message to remote ({} B)",
-            msg.len()
-        );
-
-        match state.forward_sink(client, remote_id, transport).await {
-            Ok(mut sink) => {
-                let _ = sink.send(msg.into()).await.map_err(|_| {
-                    let err = "Net: error sending message: session closed".to_string();
-                    handler_reply_service_err(request_id, err, tx);
-                });
-            }
-            Err(error) => {
-                let err = format!("Net: error forwarding message: {:?}", error);
-                handler_reply_service_err(request_id, err, tx);
-            }
+        let frame = Frame {
+            id: request_id.clone(),
+            bytes: msg,
+            reply: Some(tx.clone()),
         };
+        if let Err(e) = router
+            .route(
+                (caller_id, remote_id, transport),
+                TransportChoice::Auto,
+                false,
+                Some(frame),
+            )
+            .await
+        {
+            handler_reply_service_err(request_id, format!("Net: {e}"), tx);
+        }
     });
-
     rx
 }
 
 fn push_bus_to_net(
-    client: Client,
+    router: Router,
     caller_id: NodeId,
     remote_id: NodeId,
     address: impl ToString,
     msg: &[u8],
-    state: &State,
     transport: TransportType,
 ) {
     let address = address.to_string();
-    let state = state.clone();
+
     let request_id = gen_id().to_string();
 
     ya_packet_trace::packet_trace_maybe!("net::forward_bus_to_net", {
@@ -677,24 +706,23 @@ fn push_bus_to_net(
     };
 
     tokio::task::spawn_local(async move {
-        log::debug!(
-            "Local bus push handler ({caller_id} -> {remote_id}), address: {address}, id: {request_id} -> send message to remote ({} B)",
-            msg.len()
-        );
-
-        match state
-            .forward_sink(client.clone(), remote_id, transport)
+        let frame = Frame {
+            id: request_id,
+            bytes: msg,
+            reply: None,
+        };
+        if let Err(e) = router
+            .route(
+                (caller_id, remote_id, transport),
+                TransportChoice::Auto,
+                false,
+                Some(frame),
+            )
             .await
         {
-            Ok(mut sink) => {
-                let _ = sink.send(msg.into()).await.map_err(|_| {
-                    log::debug!("Net: error sending message: session closed");
-                });
-            }
-            Err(error) => {
-                log::debug!("Net: error forwarding message: {}", error);
-            }
-        };
+            counter!("net.push_failed", 1);
+            log::debug!("Push failed: {e}");
+        }
     });
 }
 
@@ -1301,7 +1329,8 @@ struct PublishedIdentities {
 }
 
 #[derive(Clone)]
-struct State {
+pub(super) struct State {
+    pub(super) book: RouteBook,
     inner: Rc<RefCell<StateInner>>,
 }
 
@@ -1317,6 +1346,7 @@ struct StateInner {
 impl State {
     fn new(ids: impl IntoIterator<Item = NodeId>, services: HashSet<String>) -> Self {
         Self {
+            book: RouteBook::default(),
             inner: Rc::new(RefCell::new(StateInner {
                 ids: ids.into_iter().collect(),
                 services,
@@ -1325,7 +1355,65 @@ impl State {
         }
     }
 
-    async fn forward_sink(
+    pub(super) fn is_local(&self, id: NodeId) -> bool {
+        self.inner.borrow().ids.contains(&id)
+    }
+
+    #[cfg(feature = "iroh")]
+    pub(super) fn update_ids(&self, ids: impl Iterator<Item = NodeId>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.ids = ids.collect();
+        inner.services = inner
+            .ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    net::net_service(id),
+                    net::net_service_udp(id),
+                    net::net_transfer_service(id),
+                ]
+            })
+            .collect();
+    }
+
+    pub(super) fn register(
+        &self,
+        id: &str,
+        caller_id: NodeId,
+        remote_id: NodeId,
+        tx: BusSender,
+        active: Active,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        inner.requests.retain(|_, r| !r.tx.is_closed());
+        anyhow::ensure!(!inner.requests.contains_key(id), "duplicate request id");
+        inner.requests.insert(
+            id.into(),
+            Request {
+                caller_id,
+                remote_id,
+                tx,
+                _active: Rc::new(active),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn remove_request(&self, id: &str) {
+        self.inner.borrow_mut().requests.remove(id);
+    }
+
+    pub(super) fn cancel_requests(&self, peers: &HashSet<NodeId>) {
+        self.inner.borrow_mut().requests.retain(|id, r| {
+            if !peers.contains(&r.remote_id) {
+                return true;
+            }
+            handler_reply_service_err(id, "disconnected", r.tx.clone());
+            false
+        });
+    }
+
+    pub(super) async fn forward_sink(
         &self,
         client: Client,
         remote_id: NodeId,
@@ -1347,7 +1435,7 @@ impl State {
         Ok(forward)
     }
 
-    fn get_public_service(&self, addr: &str) -> Option<String> {
+    pub(super) fn get_public_service(&self, addr: &str) -> Option<String> {
         let inner = self.inner.borrow();
         RevPrefixes(addr)
             .find_map(|s| inner.services.get(s))
@@ -1400,8 +1488,7 @@ struct Request<S: Clone> {
     caller_id: NodeId,
     #[allow(unused)]
     remote_id: NodeId,
-    #[allow(unused)]
-    address: String,
+    _active: Rc<Active>,
     tx: S,
 }
 
@@ -1411,7 +1498,11 @@ fn handler_reply_bad_request(request_id: impl ToString, error: impl ToString, tx
 }
 
 #[inline]
-fn handler_reply_service_err(request_id: impl ToString, error: impl ToString, tx: BusSender) {
+pub(super) fn handler_reply_service_err(
+    request_id: impl ToString,
+    error: impl ToString,
+    tx: BusSender,
+) {
     handler_reply_err(request_id, error, CallReplyCode::ServiceFailure, tx);
 }
 
@@ -1470,7 +1561,7 @@ pub fn parse_from_to_addr(addr: &str) -> anyhow::Result<(NodeId, NodeId, String)
     Ok((from_id, to_id, format!("{}{}", prefix, addr)))
 }
 
-fn gen_id() -> u64 {
+pub(super) fn gen_id() -> u64 {
     use rand::Rng;
     let mut rng = rand::thread_rng();
     rng.gen::<u64>() & 0x001f_ffff_ffff_ffff_u64

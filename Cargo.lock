@@ -3861,6 +3861,7 @@ dependencies = [
  "atomic-polyfill",
  "hash32",
  "rustc_version",
+ "serde",
  "spin 0.9.9",
  "stable_deref_trait",
 ]
@@ -4740,6 +4741,20 @@ dependencies = [
  "url",
  "webpki-roots 1.0.11",
  "ws_stream_wasm",
+]
+
+[[package]]
+name = "iroh-tickets"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da53233419ca36bf521ed45683b7748366f9b233032891eefc2d70567a84ac54"
+dependencies = [
+ "data-encoding",
+ "derive_more 2.1.1",
+ "iroh-base",
+ "n0-error",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -6689,6 +6704,7 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
+ "heapless",
  "postcard-derive",
  "serde",
 ]
@@ -11836,6 +11852,7 @@ dependencies = [
  "futures 0.3.31",
  "humantime 2.3.0",
  "iroh",
+ "iroh-tickets",
  "lazy_static",
  "log",
  "metrics 0.12.1",
@@ -11844,6 +11861,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "structopt",
  "strum 0.24.1",
  "test-case 2.2.2",

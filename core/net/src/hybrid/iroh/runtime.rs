@@ -1,0 +1,696 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ::iroh::{
+    endpoint::{presets, Connection, Incoming, IncomingAddr, QuicTransportConfig},
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, Watcher,
+};
+use anyhow::{ensure, Result};
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use ya_core_model::{
+    identity,
+    net::local::{IrohSession, IrohStatus, PeerTicket},
+    NodeId,
+};
+use ya_relay_client::{model::IROH_TICKET_V1, Client};
+use ya_service_bus::{typed, RpcEndpoint};
+
+use super::super::{crypto::IdentityCryptoProvider, service::State, transport::RouteBook};
+use super::{
+    auth,
+    rpc::{self, Session},
+    tickets, RelayDiscovery, LOOKUP_TIMEOUT,
+};
+
+const MAX_CONNECTIONS: usize = 64;
+const HANDSHAKE: Duration = Duration::from_secs(5);
+const SESSION_LIFETIME: Duration = Duration::from_secs(1800);
+type Pair = (NodeId, NodeId);
+
+#[derive(Clone)]
+pub(crate) struct Runtime(Rc<Inner>);
+
+struct Inner {
+    client: Client,
+    server: SocketAddr,
+    crypto: IdentityCryptoProvider,
+    state: State,
+    book: RouteBook,
+    relays: RelayDiscovery,
+    status: RefCell<IrohStatus>,
+    ack: RefCell<Option<(String, Instant)>>,
+    retry: Cell<Option<Instant>>,
+    endpoint: RefCell<Option<Endpoint>>,
+    ids: RefCell<HashSet<NodeId>>,
+    generation: Cell<u64>,
+    changed: watch::Sender<u64>,
+    stopped: Cell<bool>,
+    worker: RefCell<Option<JoinHandle<()>>>,
+    lookup: tickets::Cache,
+    sessions: RefCell<Vec<Rc<Session>>>,
+    failed: RefCell<HashMap<NodeId, (Instant, u32)>>,
+    disconnected: RefCell<HashMap<NodeId, Instant>>,
+    pending: RefCell<HashMap<EndpointId, Instant>>,
+    handshakes: Semaphore,
+    reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+}
+
+impl Runtime {
+    pub fn new(
+        client: Client,
+        server: SocketAddr,
+        crypto: IdentityCryptoProvider,
+        state: State,
+        book: RouteBook,
+        relays: RelayDiscovery,
+    ) -> Self {
+        Self(Rc::new(Inner {
+            client,
+            server,
+            crypto,
+            state,
+            book,
+            relays,
+            status: RefCell::new(IrohStatus {
+                endpoint: "starting".into(),
+                publication: "none".into(),
+                ..Default::default()
+            }),
+            ack: Default::default(),
+            retry: Default::default(),
+            endpoint: Default::default(),
+            ids: Default::default(),
+            generation: Cell::new(0),
+            changed: watch::channel(0).0,
+            stopped: Cell::new(false),
+            worker: Default::default(),
+            lookup: Default::default(),
+            sessions: Default::default(),
+            failed: Default::default(),
+            disconnected: Default::default(),
+            pending: Default::default(),
+            handshakes: Semaphore::new(8),
+            reads: Arc::new(Semaphore::new(32)),
+            writes: Arc::new(Semaphore::new(32)),
+        }))
+    }
+
+    pub fn start(&self, subscribed: bool) {
+        if !subscribed {
+            self.degraded("identity-events");
+            return;
+        }
+        let this = self.clone();
+        let task = tokio::task::spawn_local(async move {
+            this.run().await;
+        });
+        self.0.worker.replace(Some(task));
+    }
+
+    fn degraded(&self, reason: &str) {
+        let mut status = self.0.status.borrow_mut();
+        status.endpoint = "degraded".into();
+        status.last_error = Some(reason.into());
+    }
+
+    pub fn identity_changed(&self) {
+        self.0.ids.borrow_mut().clear();
+        self.invalidate();
+        self.0.changed.send_modify(|g| *g += 1);
+    }
+
+    fn invalidate(&self) {
+        let inner = &self.0;
+        inner.generation.set(inner.generation.get() + 1);
+        inner.lookup.clear();
+        inner.failed.borrow_mut().clear();
+        inner.ack.take();
+        for session in inner.sessions.take() {
+            session.conn.close(0u32.into(), b"network changed");
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.0.stopped.set(true);
+        self.identity_changed();
+        let task = self.0.worker.take();
+        if let Some(mut task) = task {
+            if timeout(Duration::from_secs(12), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
+
+    async fn relay_session(&self) -> Option<String> {
+        self.0
+            .client
+            .sessions()
+            .await
+            .into_iter()
+            .find(|s| s.remote == self.0.server)
+            .map(|s| s.id.to_string())
+    }
+
+    pub async fn status(&self) -> IrohStatus {
+        let current = self.relay_session().await;
+        let mut status = self.0.status.borrow().clone();
+        let pool = self.0.relays.status();
+        status.relay_source = Some(pool.relay_source);
+        status.relay_urls = pool.relay_urls;
+        if status.publication == "acknowledged" {
+            if let Some((_, time)) = self
+                .0
+                .ack
+                .borrow()
+                .as_ref()
+                .filter(|(id, _)| Some(id) == current.as_ref())
+            {
+                status.acknowledgement_age_ms = Some(time.elapsed().as_millis() as u64);
+            } else {
+                status.publication = "pending".into();
+                status.acknowledged_at = None;
+            }
+        }
+        status.retry_after_ms = self
+            .0
+            .retry
+            .get()
+            .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64);
+        let sessions = self.sessions();
+        status.connections = sessions.len();
+        status.active_streams = sessions.iter().map(|s| s.active_streams).sum();
+        status
+    }
+
+    pub fn sessions(&self) -> Vec<IrohSession> {
+        self.0
+            .sessions
+            .borrow()
+            .iter()
+            .filter(|s| s.conn.close_reason().is_none())
+            .map(|s| s.snapshot())
+            .collect()
+    }
+
+    pub async fn find(&self, peer: NodeId) -> PeerTicket {
+        let hint = self
+            .0
+            .lookup
+            .lookup(&self.0.client, &self.0.relays, peer)
+            .await;
+        tickets::describe(hint)
+    }
+
+    async fn refresh_ids(&self) -> Result<()> {
+        let ids = typed::service(identity::BUS_ID)
+            .send(identity::List {})
+            .await??;
+        let unlocked: HashSet<_> = ids
+            .iter()
+            .filter(|i| !i.deleted && !i.is_locked)
+            .map(|i| i.node_id)
+            .collect();
+        ensure!(
+            unlocked.contains(&self.0.client.node_id()),
+            "locked default"
+        );
+        self.0
+            .state
+            .update_ids(ids.into_iter().filter(|i| !i.deleted).map(|i| i.node_id));
+        self.0.ids.replace(unlocked);
+        Ok(())
+    }
+
+    async fn run(&self) {
+        let inner = &self.0;
+        let mut pools = inner.relays.0.clone();
+        let mut changed = inner.changed.subscribe();
+        let mut delay = 1;
+        while !inner.stopped.get() {
+            let map = pools.borrow_and_update().map.clone();
+            changed.borrow_and_update();
+            let online = async {
+                if map.is_empty() {
+                    return std::future::pending::<()>().await;
+                }
+                if !matches!(
+                    timeout(LOOKUP_TIMEOUT, self.refresh_ids()).await,
+                    Ok(Ok(()))
+                ) {
+                    self.degraded("identity-unavailable");
+                    return;
+                }
+                let config = QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(1u32.into())
+                    .max_concurrent_uni_streams(0u32.into())
+                    .datagram_receive_buffer_size(None)
+                    .datagram_send_buffer_size(0)
+                    .stream_receive_window((512u32 * 1024).into())
+                    .receive_window((4u32 * 1024 * 1024).into())
+                    .send_window(4 * 1024 * 1024)
+                    .build();
+                let bind = Endpoint::builder(presets::Minimal)
+                    .clear_ip_transports()
+                    .keylog(false)
+                    .transport_config(config)
+                    .relay_mode(RelayMode::Custom(map.clone()))
+                    .alpns(vec![auth::ALPN.to_vec()])
+                    .bind();
+                let Ok(Ok(ep)) = timeout(Duration::from_secs(10), bind).await else {
+                    self.degraded("bind");
+                    return;
+                };
+                inner.endpoint.replace(Some(ep.clone()));
+                {
+                    let mut status = inner.status.borrow_mut();
+                    status.endpoint_id = Some(ep.id().to_string());
+                    status.endpoint = "starting".into();
+                    status.last_error = None;
+                }
+                delay = 1;
+                // Start accepting before the first registration can be acknowledged.
+                tokio::select! {
+                    _=self.listen(&ep)=>{},
+                    _=self.publish_loop(&ep,&map)=>{},
+                }
+                self.degraded("endpoint-closed");
+            };
+            let retry = tokio::select! {
+                _=changed.changed()=>false,
+                _=pools.changed()=>false,
+                _=online=>true,
+            };
+            self.invalidate();
+            let endpoint = inner.endpoint.take();
+            if let Some(ep) = endpoint {
+                self.withdraw().await;
+                let _ = timeout(LOOKUP_TIMEOUT, ep.close()).await;
+                inner.status.borrow_mut().endpoint_id = None;
+            }
+            if retry && !inner.stopped.get() {
+                let wait = Duration::from_millis(delay * 1000 + rand::random::<u64>() % 1000);
+                inner.retry.set(Some(Instant::now() + wait));
+                tokio::select! {_=sleep(wait)=>{},_=changed.changed()=>{},_=pools.changed()=>{}}
+                inner.retry.set(None);
+                delay = (delay * 2).min(60);
+            }
+        }
+    }
+
+    async fn withdraw(&self) {
+        self.0.ack.take();
+        let registered = self
+            .0
+            .client
+            .local_alternative_addresses()
+            .iter()
+            .any(|a| a.network == IROH_TICKET_V1);
+        let result = if registered {
+            match timeout(
+                LOOKUP_TIMEOUT,
+                self.0.client.remove_alternative_address(IROH_TICKET_V1),
+            )
+            .await
+            {
+                Ok(Ok(true)) => "withdrawn",
+                Ok(Ok(false)) => "unsupported",
+                _ => "failed",
+            }
+        } else {
+            "none"
+        };
+        let mut status = self.0.status.borrow_mut();
+        status.acknowledged_at = None;
+        status.advertised_relays.clear();
+        status.publication = result.into();
+    }
+
+    async fn register(&self, addr: &EndpointAddr, bytes: Vec<u8>) -> Duration {
+        let before = self.relay_session().await;
+        self.0.ack.take();
+        {
+            let mut s = self.0.status.borrow_mut();
+            s.endpoint = "ready".into();
+            s.advertised_relays = addr.relay_urls().map(ToString::to_string).collect();
+            s.publication = "pending".into();
+            s.acknowledged_at = None;
+        }
+        let result = timeout(
+            LOOKUP_TIMEOUT,
+            self.0.client.set_alternative_address(IROH_TICKET_V1, bytes),
+        )
+        .await;
+        let after = self.relay_session().await;
+        let mut status = self.0.status.borrow_mut();
+        status.last_error = None;
+        status.publication = match (result, after) {
+            (Ok(Ok(true)), Some(id)) if before.as_ref() == Some(&id) => {
+                self.0.ack.replace(Some((id, Instant::now())));
+                status.acknowledged_at = Some(chrono::Utc::now().to_rfc3339());
+                metrics::counter!("net.iroh.publication_ack", 1);
+                "acknowledged"
+            }
+            (Ok(Ok(true)), _) => "pending",
+            (Ok(Ok(false)), _) => "unsupported",
+            _ => {
+                status.last_error = Some("publication".into());
+                metrics::counter!("net.iroh.publication_error", 1);
+                "failed"
+            }
+        }
+        .into();
+        Duration::from_secs(
+            if matches!(status.publication.as_str(), "unsupported" | "acknowledged") {
+                120 + rand::random::<u64>() % 30
+            } else {
+                5
+            },
+        )
+    }
+
+    async fn publish_loop(&self, ep: &Endpoint, map: &RelayMap) {
+        let mut watcher = ep.watch_addr();
+        let mut previous = None;
+        let mut next = Instant::now();
+        let mut last_attempt = None;
+        let mut offline = Instant::now();
+        loop {
+            let addr = watcher.get();
+            let desired = tickets::approved(&addr, map)
+                .and_then(|a| tickets::publication(&a, map).map(|b| (a, b)));
+            let current = self.relay_session().await;
+            let lost = self
+                .0
+                .ack
+                .borrow()
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id) != current.as_ref());
+            if lost {
+                self.0.ack.take();
+                next = Instant::now();
+            }
+            if desired != previous || Instant::now() >= next {
+                if let Some((addr, bytes)) = &desired {
+                    if let Some(at) = last_attempt {
+                        tokio::time::sleep_until(at).await;
+                        if watcher.update() {
+                            continue;
+                        }
+                    }
+                    last_attempt = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    next = Instant::now() + self.register(addr, bytes.clone()).await;
+                    self.0
+                        .retry
+                        .set(self.0.ack.borrow().is_none().then_some(next));
+                    offline = Instant::now();
+                } else {
+                    if previous.is_some() || self.0.status.borrow().publication == "failed" {
+                        self.withdraw().await;
+                    }
+                    if offline.elapsed() > Duration::from_secs(10) {
+                        self.degraded("no-home-relay");
+                    } else {
+                        self.0.status.borrow_mut().endpoint = "starting".into();
+                    }
+                    next = Instant::now() + Duration::from_secs(5);
+                }
+                previous = desired;
+            }
+            tokio::select! {
+                result=watcher.updated()=>{if result.is_err(){break;}},
+                _=sleep(Duration::from_secs(2))=>{},
+            }
+        }
+    }
+
+    fn allowed(&self, generation: u64, node: NodeId) -> bool {
+        self.0.generation.get() == generation && self.0.ids.borrow().contains(&node)
+    }
+
+    fn disconnected(&self, peer: NodeId, start: Instant) -> bool {
+        self.0
+            .disconnected
+            .borrow()
+            .get(&peer)
+            .is_some_and(|t| *t >= start)
+    }
+
+    pub fn disconnect(&self, peer: NodeId) -> HashSet<NodeId> {
+        let mut peers = HashSet::from([peer]);
+        for s in self.0.sessions.borrow().iter() {
+            if s.remote.acting == peer || s.remote.default == peer {
+                peers.insert(s.remote.default);
+            }
+        }
+        self.0.sessions.borrow_mut().retain(|s| {
+            if !peers.contains(&s.remote.default) {
+                return true;
+            }
+            peers.insert(s.remote.acting);
+            s.conn.close(0u32.into(), b"disconnect");
+            false
+        });
+        let mut cancelled = self.0.disconnected.borrow_mut();
+        cancelled.retain(|_, t| t.elapsed() < Duration::from_secs(15));
+        for id in &peers {
+            cancelled.insert(*id, Instant::now());
+            self.0.lookup.forget(*id);
+            self.0.failed.borrow_mut().remove(id);
+        }
+        peers
+    }
+
+    async fn listen(&self, ep: &Endpoint) {
+        while let Some(incoming) = ep.accept().await {
+            let IncomingAddr::Relay { endpoint_id, url } = incoming.remote_addr() else {
+                incoming.ignore();
+                continue;
+            };
+            if self.0.relays.0.borrow().map.get(&url).is_none()
+                || self.0.sessions.borrow().len() >= MAX_CONNECTIONS
+            {
+                incoming.ignore();
+                continue;
+            }
+            let mut pending = self.0.pending.borrow_mut();
+            pending.retain(|_, time| time.elapsed() < HANDSHAKE);
+            if pending.len() >= 64 || pending.contains_key(&endpoint_id) {
+                incoming.ignore();
+                continue;
+            }
+            pending.insert(endpoint_id, Instant::now());
+            let this = self.clone();
+            let generation = self.0.generation.get();
+            let id = ep.id();
+            tokio::task::spawn_local(async move {
+                if !matches!(
+                    timeout(HANDSHAKE, this.accept(incoming, id, generation)).await,
+                    Ok(Ok(()))
+                ) {
+                    metrics::counter!("net.iroh.inbound_rejected", 1);
+                }
+            });
+        }
+    }
+
+    async fn accept(&self, incoming: Incoming, id: EndpointId, generation: u64) -> Result<()> {
+        let start = Instant::now();
+        let _permit = self.0.handshakes.try_acquire()?;
+        let conn = incoming.await?;
+        self.establish(conn, id, generation, start, None).await?;
+        Ok(())
+    }
+
+    async fn establish(
+        &self,
+        conn: Connection,
+        id: EndpointId,
+        generation: u64,
+        start: Instant,
+        outgoing: Option<Pair>,
+    ) -> Result<Rc<Session>> {
+        let verified = auth::authenticate(&conn, id, &self.0.crypto, outgoing, |node| {
+            self.allowed(generation, node)
+        })
+        .await?;
+        let auth::Authenticated {
+            local,
+            remote,
+            control,
+        } = verified;
+        ensure!(
+            self.allowed(generation, local.acting) && self.allowed(generation, local.default),
+            "identity changed"
+        );
+        ensure!(
+            !self.disconnected(remote.acting, start) && !self.disconnected(remote.default, start),
+            "disconnected"
+        );
+        ensure!(
+            self.0.sessions.borrow().len() < MAX_CONNECTIONS,
+            "connection limit"
+        );
+        let key = (local.acting, remote.acting);
+        let initiated = outgoing.is_some();
+        let new = Rc::new(Session {
+            conn,
+            local,
+            remote,
+            initiated,
+            created: Instant::now(),
+            outgoing: Cell::new(0),
+            incoming: Cell::new(0),
+            sent: Cell::new(0),
+            received: Cell::new(0),
+        });
+        if let Some(old) = self.session(key) {
+            let prefer_new = old.initiated != initiated && initiated == (id < new.conn.remote_id());
+            if !prefer_new {
+                new.conn.close(0u32.into(), b"duplicate");
+                return Ok(old);
+            }
+            // Existing streams stay on their original connection until completion.
+            let previous = old;
+            tokio::task::spawn_local(async move {
+                while previous.outgoing.get() + previous.incoming.get() != 0 {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                previous.conn.close(0u32.into(), b"duplicate");
+            });
+        }
+        self.0.sessions.borrow_mut().push(new.clone());
+        let this = self.clone();
+        let session = new.clone();
+        tokio::task::spawn_local(async move {
+            let (_tx, mut rx) = control;
+            let mut extra = [0; 1];
+            tokio::select! {
+                _=rx.read(&mut extra)=>{},
+                _=rpc::serve(session.clone(),this.0.state.clone(),this.0.book.clone(),this.0.reads.clone())=>{},
+                _=sleep(SESSION_LIFETIME)=>{},
+            }
+            session.conn.close(0u32.into(), b"session ended");
+            this.0
+                .sessions
+                .borrow_mut()
+                .retain(|s| !Rc::ptr_eq(s, &session));
+        });
+        metrics::counter!("net.iroh.authenticated", 1);
+        Ok(new)
+    }
+
+    fn session(&self, key: Pair) -> Option<Rc<Session>> {
+        self.0
+            .sessions
+            .borrow()
+            .iter()
+            .rev()
+            .find(|s| (s.local.acting, s.remote.acting) == key && s.conn.close_reason().is_none())
+            .cloned()
+    }
+
+    async fn dial(&self, key: Pair, ep: Endpoint) -> Result<Rc<Session>, &'static str> {
+        let start = Instant::now();
+        let generation = self.0.generation.get();
+        let addr = self
+            .0
+            .lookup
+            .lookup(&self.0.client, &self.0.relays, key.1)
+            .await
+            .map_err(|reason| match reason {
+                "absent" => "ticket-absent",
+                "rejected" => "ticket-rejected",
+                _ => "lookup-failed",
+            })?;
+        if addr.id == ep.id() || !self.allowed(generation, key.0) || self.disconnected(key.1, start)
+        {
+            return Err("invalid-target");
+        }
+        let _permit = self
+            .0
+            .handshakes
+            .try_acquire()
+            .map_err(|_| "handshake-limit")?;
+        let id = addr.id;
+        let conn = ep
+            .connect(addr, auth::ALPN)
+            .await
+            .map_err(|_| "dial-failed")?;
+        if conn.remote_id() != id {
+            return Err("endpoint-mismatch");
+        }
+        self.establish(conn, ep.id(), generation, start, Some(key))
+            .await
+            .map_err(|_| "auth-failed")
+    }
+
+    pub async fn prepare(
+        &self,
+        key: Pair,
+        open: bool,
+    ) -> Result<(&'static str, bool, Option<rpc::RpcStream>), &'static str> {
+        let (session, reused) = if let Some(s) = self.session(key) {
+            (s, true)
+        } else {
+            let ep = self
+                .0
+                .endpoint
+                .borrow()
+                .clone()
+                .ok_or("endpoint-unavailable")?;
+            if self
+                .0
+                .failed
+                .borrow()
+                .get(&key.1)
+                .is_some_and(|(until, _)| *until > Instant::now())
+            {
+                return Err("backoff");
+            }
+            let dial = timeout(HANDSHAKE, self.dial(key, ep))
+                .await
+                .unwrap_or(Err("dial-timeout"));
+            match dial {
+                Ok(s) => {
+                    self.0.failed.borrow_mut().remove(&key.1);
+                    (s, false)
+                }
+                Err(reason) => {
+                    if reason != "ticket-absent" {
+                        self.0.lookup.forget(key.1);
+                        let mut failed = self.0.failed.borrow_mut();
+                        failed.retain(|_, (until, _)| until.elapsed() < Duration::from_secs(60));
+                        if failed.len() < 256 {
+                            let count = failed.get(&key.1).map_or(1, |(_, n)| (n + 1).min(5));
+                            failed.insert(
+                                key.1,
+                                (Instant::now() + Duration::from_secs(1 << count), count),
+                            );
+                        }
+                    }
+                    return Err(reason);
+                }
+            }
+        };
+        let stream = if open {
+            let permit = self
+                .0
+                .writes
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "stream-limit")?;
+            Some(session.open(permit).await.map_err(|_| "stream-closed")?)
+        } else {
+            None
+        };
+        Ok((session.path(), reused, stream))
+    }
+}

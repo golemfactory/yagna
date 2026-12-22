@@ -9,7 +9,9 @@ use humantime::format_duration;
 use structopt::*;
 use ya_client_model::NodeId;
 
+use serde_json::{json, Value};
 use ya_core_model::net::local as model;
+use ya_core_model::net::local::TransportChoice as Choice;
 use ya_service_api::{CliCtx, CommandOutput, ResponseTable};
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
@@ -19,23 +21,33 @@ use ya_service_bus::{typed as bus, RpcEndpoint};
 pub enum NetCommand {
     /// Show network status
     Status {
-        /// Include the daemon's Iroh relay selection and configured HTTPS URLs.
+        /// Include endpoint, relay URLs, publication and traffic details.
         #[structopt(long)]
         details: bool,
     },
-    /// List network sessions
-    Sessions {},
-    /// List virtual sockets
+    /// Inspect local ya-relay sessions and authenticated Iroh connections
+    Sessions {
+        #[structopt(long)]
+        details: bool,
+    },
+    /// Inspect local routing decisions without dialing a peer
+    Routes { node_id: Option<NodeId> },
+    /// List smoltcp virtual sockets (excludes QUIC streams)
     Sockets {},
-    /// Find node
+    /// Query the relay for a node without dialing it
     Find {
         /// Node information to query for
         node_id: String,
+        /// Include the verified endpoint ID and allowed relay addresses
+        #[structopt(long)]
+        details: bool,
     },
-    /// Ping connected nodes
+    /// Send a Reliable GSB probe and, in auto mode, an independent UDP probe
     Ping {
         /// If None, all connected Nodes will be pinged.
         node_id: Option<String>,
+        #[structopt(long,default_value="auto",possible_values=&["auto","iroh","ya-relay"],parse(try_from_str=parse_transport))]
+        transport: Choice,
     },
     /// Establish connection to other Node
     Connect {
@@ -43,10 +55,14 @@ pub enum NetCommand {
         /// Add Node to neighborhood
         #[structopt(long)]
         keep_alive: bool,
+        #[structopt(long)]
+        details: bool,
+        #[structopt(long,default_value="auto",possible_values=&["auto","iroh","ya-relay"],parse(try_from_str=parse_transport))]
+        transport: Choice,
     },
     /// Disconnect Node
     Disconnect { node_id: String },
-    /// List current neighbors of this Node.
+    /// Query the ya-relay neighbourhood without probing peers
     ListNeighbors { size: u32 },
 }
 
@@ -72,16 +88,69 @@ impl NetCommand {
                         "inMib": to_mib(status.metrics.rx_total, is_json),
                     }
                 });
-                if details {
+                if let Some(snapshot) = capability().await? {
+                    if details {
+                        output["iroh"] = json!(snapshot);
+                    } else if !is_json {
+                        output["iroh"] = json!({"endpoint":snapshot.endpoint,"publication":snapshot.publication,"connections":snapshot.connections,"activeStreams":snapshot.active_streams});
+                    }
+                } else if details {
                     let relays = bus::service(model::BUS_ID)
                         .send(model::IrohRelayStatus {})
                         .await
-                        .context("Iroh relay details require a compatible Yagna daemon")??;
-                    output["iroh"] = serde_json::to_value(relays)?;
+                        .context("Iroh status requires a compatible hybrid daemon")??;
+                    output["iroh"] = json!(relays);
                 }
                 CommandOutput::object(output)
             }
-            NetCommand::Sessions {} => {
+            NetCommand::Routes { node_id } => {
+                require_transport().await?;
+                let rows = bus::service(model::BUS_ID)
+                    .send(model::TransportRoutes { node: node_id })
+                    .await??;
+                if is_json {
+                    return CommandOutput::object(rows);
+                }
+                Ok(ResponseTable {
+                    columns: [
+                        "Peer",
+                        "Local",
+                        "Channel",
+                        "Direction",
+                        "Source",
+                        "Transport",
+                        "Path",
+                        "Current",
+                        "Active RPCs",
+                        "Fallback",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    values: rows
+                        .into_iter()
+                        .map(|r| {
+                            json!([
+                                r.node_id,
+                                r.local_id,
+                                r.channel,
+                                r.direction,
+                                if r.diagnostic {
+                                    "diagnostic"
+                                } else {
+                                    "application"
+                                },
+                                r.decision.transport,
+                                r.decision.path,
+                                r.current_path,
+                                r.active_rpcs,
+                                r.decision.fallback_reason
+                            ])
+                        })
+                        .collect(),
+                }
+                .into())
+            }
+            NetCommand::Sessions { details } => {
                 let mut sessions: Vec<model::SessionResponse> = bus::service(model::BUS_ID)
                     .send(model::Sessions {})
                     .await
@@ -89,38 +158,100 @@ impl NetCommand {
 
                 sessions.sort_by_key(|s| s.node_id.unwrap_or_default().into_array());
 
-                Ok(ResponseTable {
-                    columns: vec![
-                        "nodeId".into(),
-                        "address".into(),
-                        "type".into(),
-                        "seen".into(),
-                        "time".into(),
-                        "ping".into(),
-                        "in [MiB]".into(),
-                        "out [MiB]".into(),
-                    ],
+                let table = ResponseTable {
+                    columns: [
+                        "nodeId",
+                        "address",
+                        "type",
+                        "seen",
+                        "time",
+                        "ping",
+                        "in [MiB]",
+                        "out [MiB]",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     values: sessions
-                        .into_iter()
+                        .iter()
                         .map(|s| {
                             let seen = Duration::from_secs(s.seen.as_secs());
                             let duration = Duration::from_secs(s.duration.as_secs());
                             let ping = Duration::from_millis(s.ping.as_millis() as u64);
-
-                            serde_json::json! {[
-                                s.node_id.map(|id| id.to_string()).unwrap_or_default(),
+                            let (rx, tx) = (s.metrics.rx_total, s.metrics.tx_total);
+                            json!([
+                                s.node_id.map(|n| n.to_string()).unwrap_or_default(),
                                 s.remote_address.to_string(),
                                 s.session_type,
                                 format_duration(seen).to_string(),
                                 format_duration(duration).to_string(),
                                 format_duration(ping).to_string(),
-                                to_mib(s.metrics.tx_total, is_json),
-                                to_mib(s.metrics.rx_total, is_json),
-                            ]}
+                                to_mib(if is_json { tx } else { rx }, is_json),
+                                to_mib(if is_json { rx } else { tx }, is_json)
+                            ])
                         })
                         .collect(),
+                };
+                let supported = capability().await?.is_some();
+                anyhow::ensure!(
+                    !details || supported,
+                    "session details require a transport-aware hybrid daemon"
+                );
+                if !supported || (is_json && !details) {
+                    return Ok(table.into());
                 }
-                .into())
+                let connections = bus::service(model::BUS_ID)
+                    .send(model::TransportSessions {})
+                    .await??;
+                if is_json {
+                    let relay=sessions.into_iter().map(|s|json!({"nodeId":s.node_id,"address":s.remote_address,"type":s.session_type,"ageMs":s.duration.as_millis() as u64,
+                        "sentBytes":s.metrics.tx_total,"receivedBytes":s.metrics.rx_total,"rttMs":s.ping.as_secs_f64()*1000.0})).collect::<Vec<_>>();
+                    return CommandOutput::object(
+                        json!({"yaRelaySessions":relay,"irohConnections":connections}),
+                    );
+                }
+                let mut quic = ResponseTable {
+                    columns: [
+                        "Peer",
+                        "Local",
+                        "Path",
+                        "Age (ms)",
+                        "Active RPCs",
+                        "RTT (ms)",
+                        "Received (B)",
+                        "Sent (B)",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    values: connections
+                        .iter()
+                        .map(|c| {
+                            json!([
+                                c.node_id,
+                                c.local_id,
+                                c.path,
+                                c.age_ms,
+                                c.active_streams,
+                                c.rtt_ms,
+                                c.received_bytes,
+                                c.sent_bytes
+                            ])
+                        })
+                        .collect(),
+                };
+                if details {
+                    quic.columns.push("Endpoint".into());
+                    for (row, conn) in quic.values.iter_mut().zip(connections) {
+                        if let Value::Array(values) = row {
+                            values.push(conn.endpoint_id.into());
+                        }
+                    }
+                }
+                Ok(CommandOutput::MultiTable {
+                    tables: vec![
+                        table.with_header("ya-relay".into()),
+                        quic.with_header("Iroh".into()),
+                    ],
+                })
             }
             NetCommand::Sockets {} => {
                 let mut sockets: Vec<model::SocketResponse> = bus::service(model::BUS_ID)
@@ -160,45 +291,109 @@ impl NetCommand {
                 }
                 .into())
             }
-            NetCommand::Find { node_id } => {
-                let node: model::FindNodeResponse = bus::service(model::BUS_ID)
+            NetCommand::Find { node_id, details } => {
+                let peer = node_id.parse()?;
+                let node = bus::service(model::BUS_ID)
                     .send(model::FindNode { node_id })
-                    .await
-                    .map_err(anyhow::Error::msg)??;
-
-                find_node_to_output(node)
+                    .await??;
+                let mut output = node_value(node)?;
+                if capability().await?.is_some() {
+                    let hint = bus::service(model::BUS_ID)
+                        .send(model::TransportFind { node: peer })
+                        .await;
+                    let ticket = match hint {
+                        Ok(Ok(ticket)) => ticket,
+                        _ => model::PeerTicket {
+                            status: "unavailable".into(),
+                            endpoint_id: None,
+                            relay_urls: vec![],
+                        },
+                    };
+                    if details {
+                        output["iroh"] = json!(ticket);
+                    } else if !is_json {
+                        output["iroh"] = json!({"status":ticket.status});
+                    }
+                } else {
+                    anyhow::ensure!(
+                        !details,
+                        "Iroh discovery requires a transport-aware hybrid daemon"
+                    );
+                }
+                CommandOutput::object(output)
             }
-            NetCommand::Ping { node_id } => {
-                let pings = bus::service(model::BUS_ID)
-                    .send(model::GsbPing {
-                        nodes: node_id
-                            .into_iter()
-                            .map(|id| NodeId::from_str(&id))
-                            .collect::<Result<Vec<NodeId>, _>>()?,
-                    })
-                    .await
-                    .map_err(anyhow::Error::msg)??;
-
+            NetCommand::Ping { node_id, transport } => {
+                let node = node_id.map(|s| NodeId::from_str(&s)).transpose()?;
+                let probes = if capability().await?.is_some() {
+                    bus::service(model::BUS_ID)
+                        .send(model::TransportPing { node, transport })
+                        .await??
+                } else {
+                    anyhow::ensure!(
+                        transport == Choice::Auto,
+                        "transport override unavailable on this daemon"
+                    );
+                    let old = bus::service(model::BUS_ID)
+                        .send(model::GsbPing {
+                            nodes: node.into_iter().collect(),
+                        })
+                        .await??;
+                    old.into_iter()
+                        .map(|legacy| model::ProbeResult {
+                            elapsed_ms: legacy.tcp_ping.map(|p| p.as_secs_f64() * 1000.0),
+                            legacy,
+                            route: model::Route {
+                                transport: "ya-relay".into(),
+                                path: "unknown".into(),
+                                ..Default::default()
+                            },
+                        })
+                        .collect()
+                };
+                if node.is_some() && transport != Choice::Auto {
+                    let p = probes.first().context("missing forced probe result")?;
+                    anyhow::ensure!(
+                        p.elapsed_ms.is_some(),
+                        "{}",
+                        p.route.error.as_deref().unwrap_or("probe failed")
+                    );
+                }
+                if is_json {
+                    return CommandOutput::object(
+                        probes.into_iter().map(probe_json).collect::<Vec<_>>(),
+                    );
+                }
                 Ok(ResponseTable {
-                    columns: vec![
-                        "nodeId".into(),
-                        "alias".into(),
-                        "p2p".into(),
-                        "ping (tcp)".into(),
-                        "ping (udp)".into(),
-                    ],
-                    values: pings
+                    columns: [
+                        "nodeId",
+                        "alias",
+                        "p2p",
+                        "Reliable",
+                        "Setup",
+                        "Transport",
+                        "Path",
+                        "UDP",
+                        "Fallback",
+                        "Error",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    values: probes
                         .into_iter()
-                        .map(|s| {
-                            let tcp_ping = s.tcp_ping.map(|p| p.as_secs_f64() * 1000.0);
-                            let udp_ping = s.udp_ping.map(|p| p.as_secs_f64() * 1000.0);
-                            serde_json::json! {[
+                        .map(|p| {
+                            let s = p.legacy;
+                            json!([
                                 s.node_id,
                                 s.node_alias,
                                 s.is_p2p,
-                                to_ms(tcp_ping, is_json),
-                                to_ms(udp_ping, is_json),
-                            ]}
+                                to_ms(p.elapsed_ms, false),
+                                to_ms(Some(p.route.setup_ms), false),
+                                p.route.transport,
+                                p.route.path,
+                                to_ms(s.udp_ping.map(|d| d.as_secs_f64() * 1000.0), false),
+                                p.route.fallback_reason,
+                                p.route.error
+                            ])
                         })
                         .collect(),
                 }
@@ -207,18 +402,48 @@ impl NetCommand {
             NetCommand::Connect {
                 node_id,
                 keep_alive,
+                details,
+                transport,
             } => {
-                let node: model::FindNodeResponse = bus::service(model::BUS_ID)
-                    .send(model::Connect {
-                        node: NodeId::from_str(&node_id)?,
-                        keep: keep_alive,
-                        reliable_channel: true,
-                        transfer_channel: false,
-                    })
-                    .await
-                    .map_err(anyhow::Error::msg)??;
-
-                find_node_to_output(node)
+                let node = NodeId::from_str(&node_id)?;
+                if keep_alive {
+                    eprintln!("Warning: the hybrid daemon does not implement neighbourhood retention (--keep-alive).");
+                }
+                let supported = capability().await?.is_some();
+                let extended = details || transport != Choice::Auto;
+                if !supported {
+                    anyhow::ensure!(
+                        !extended,
+                        "transport selection and details require a compatible hybrid daemon"
+                    );
+                    let result = bus::service(model::BUS_ID)
+                        .send(model::Connect {
+                            node,
+                            keep: keep_alive,
+                            reliable_channel: true,
+                            transfer_channel: false,
+                        })
+                        .await??;
+                    return CommandOutput::object(node_value(result)?);
+                }
+                let prepared = bus::service(model::BUS_ID)
+                    .send(model::TransportConnect { node, transport })
+                    .await??;
+                let mut output = match prepared.node {
+                    Some(node) => node_value(node)?,
+                    None if extended => json!({"metadata":null}),
+                    None => anyhow::bail!("route prepared but node metadata unavailable"),
+                };
+                if extended || !is_json {
+                    let mut route = json!(prepared.route);
+                    route["outcome"] = json!(if prepared.route.reused {
+                        "reused"
+                    } else {
+                        "new"
+                    });
+                    output["route"] = route;
+                }
+                CommandOutput::object(output)
             }
             NetCommand::Disconnect { node_id } => {
                 bus::service(model::BUS_ID)
@@ -268,11 +493,51 @@ fn to_mib(value: usize, is_json: bool) -> serde_json::Value {
     format_number(value as f64 / (1024. * 1024.), is_json)
 }
 
-fn find_node_to_output(response: model::FindNodeResponse) -> anyhow::Result<CommandOutput> {
+fn parse_transport(value: &str) -> Result<Choice, String> {
+    match value {
+        "auto" => Ok(Choice::Auto),
+        "iroh" => Ok(Choice::Iroh),
+        "ya-relay" => Ok(Choice::YaRelay),
+        _ => Err("invalid transport".into()),
+    }
+}
+
+// Never infer support from a mutating call or repeat a command after a timeout.
+async fn capability() -> anyhow::Result<Option<model::IrohStatus>> {
+    match bus::service(model::BUS_ID)
+        .send(model::TransportStatus {})
+        .await
+    {
+        Ok(result) => Ok(Some(result?)),
+        Err(ya_service_bus::Error::NoEndpoint(_)) => Ok(None),
+        Err(ya_service_bus::Error::GsbBadRequest(msg)) if msg == "endpoint address not found" => {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn require_transport() -> anyhow::Result<()> {
+    capability()
+        .await?
+        .context("requires a transport-aware hybrid daemon")?;
+    Ok(())
+}
+
+fn probe_json(p: model::ProbeResult) -> Value {
+    let s = p.legacy;
+    let mut reliable = json!(p.route);
+    reliable["elapsedMs"] = json!(p.elapsed_ms);
+    json!({"nodeId":s.node_id,"alias":s.node_alias,"p2p":s.is_p2p,
+        "ping (tcp)":to_ms(s.tcp_ping.map(|d|d.as_secs_f64()*1000.0),true),
+        "ping (udp)":to_ms(s.udp_ping.map(|d|d.as_secs_f64()*1000.0),true),"reliable":reliable})
+}
+
+fn node_value(response: model::FindNodeResponse) -> anyhow::Result<Value> {
     let seen = DateTime::from_timestamp(response.seen as i64, 0)
         .context("Failed on out-of-range number of seconds")?;
 
-    CommandOutput::object(serde_json::json!({
+    Ok(serde_json::json!({
         "identities": response.identities.into_iter().map(|n| n.to_string()).collect::<Vec<_>>(),
         "endpoints": response.endpoints.into_iter().map(|n| n.to_string()).collect::<Vec<_>>(),
         "seen": seen.to_string(),
@@ -300,7 +565,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relay_details_are_opt_in_for_status_only() {
+    fn transport_cli_preserves_defaults_and_rejects_bad_flags() {
         assert!(matches!(
             NetCommand::from_iter_safe(["net", "status"]),
             Ok(NetCommand::Status { details: false })
@@ -309,6 +574,51 @@ mod tests {
             NetCommand::from_iter_safe(["net", "status", "--details"]),
             Ok(NetCommand::Status { details: true })
         ));
-        assert!(NetCommand::from_iter_safe(["net", "sessions", "--details"]).is_err());
+        for cmd in ["status", "sessions"] {
+            assert!(NetCommand::from_iter_safe(["net", cmd, "--details"]).is_ok());
+        }
+        for cmd in ["find", "connect"] {
+            assert!(NetCommand::from_iter_safe(["net", cmd, "peer", "--details"]).is_ok());
+        }
+        assert!(NetCommand::from_iter_safe(["net", "routes"]).is_ok());
+        assert!(NetCommand::from_iter_safe(["net", "sockets", "--details"]).is_err());
+        assert!(
+            NetCommand::from_iter_safe(["net", "find", "peer", "--transport", "iroh"]).is_err()
+        );
+        assert!(NetCommand::from_iter_safe(["net", "ping", "--transport", "bad"]).is_err());
+        for transport in ["auto", "ya-relay", "iroh"] {
+            assert!(NetCommand::from_iter_safe(["net", "ping", "--transport", transport]).is_ok());
+            assert!(NetCommand::from_iter_safe([
+                "net",
+                "connect",
+                "peer",
+                "--transport",
+                transport
+            ])
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn quic_does_not_invent_tcp_latency() {
+        let value = probe_json(model::ProbeResult {
+            legacy: model::GsbPingResponse {
+                node_id: NodeId::default(),
+                node_alias: None,
+                is_p2p: false,
+                tcp_ping: None,
+                udp_ping: Some(Duration::from_millis(12)),
+            },
+            route: model::Route {
+                transport: "iroh".into(),
+                path: "relay".into(),
+                ..Default::default()
+            },
+            elapsed_ms: Some(5.5),
+        });
+        assert!(value["ping (tcp)"].is_null());
+        assert_eq!(value["ping (udp)"], "12.000");
+        assert_eq!(value["reliable"]["elapsedMs"], 5.5);
+        assert_eq!(value["reliable"]["transport"], "iroh");
     }
 }

@@ -6,6 +6,7 @@ mod crypto;
 mod iroh;
 mod rest_api;
 mod service;
+mod transport;
 
 pub use api::*;
 pub use rest_api::web_scope;

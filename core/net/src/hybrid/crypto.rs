@@ -122,6 +122,7 @@ impl Crypto for IdentityCrypto {
                 .await
                 .map_err(anyhow::Error::msg)??;
 
+            anyhow::ensure!(bytes.len() == 65, "invalid identity signature length");
             let v = bytes[0];
             let mut r = [0u8; 32];
             let mut s = [0u8; 32];

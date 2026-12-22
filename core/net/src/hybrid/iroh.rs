@@ -1,4 +1,13 @@
-//! Select Iroh relays independently of the UDP ya-relay server.
+//! Relay-only Iroh transport. Discovery hints are never an identity proof.
+
+mod auth;
+mod rpc;
+mod runtime;
+mod tickets;
+
+pub(super) use rpc::{RpcStream, MAX_FRAME};
+pub(super) use runtime::Runtime;
+const STREAMS: u32 = 16;
 
 use std::time::Duration;
 
@@ -104,6 +113,7 @@ fn relay_url(host: &str, port: u16) -> Option<RelayUrl> {
     format!("https://{host}:{port}/").parse().ok()
 }
 
+#[derive(Clone)]
 pub(super) struct RelayDiscovery(watch::Receiver<RelayPool>);
 
 impl RelayDiscovery {
