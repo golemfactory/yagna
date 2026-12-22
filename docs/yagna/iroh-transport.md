@@ -19,9 +19,9 @@ Set `YA_NET_IROH_ENABLED=false` before starting the daemon to skip this lookup.
   The [RelayMap](https://docs.rs/iroh/1.7.0/iroh/struct.RelayMap.html) holds
   the entire pool. Iroh will choose the home relay. SRV priority and weight
   do not restrict the pool.
-- Configure each TCP target with `RelayConfig::new(url, None)`. An HTTPS
-  reverse proxy such as Caddy can forward upgraded WebSocket connections.
-  The record gives no evidence of a separate UDP address discovery service.
+- Configure each TCP target with `RelayConfig::new(url, None)`. The SRV
+  record advertises the HTTPS relay. It does not specify a UDP port for
+  QUIC address discovery.
 - When no usable targets exist, select [Iroh's production relays](https://docs.rs/iroh/1.7.0/iroh/defaults/prod/fn.default_relay_map.html).
   Keep the two pools separate. An unsuccessful dial does not switch pools.
 - Limit each lookup to three seconds. On the first lookup error, select
