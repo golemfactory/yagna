@@ -218,6 +218,21 @@ pub mod local {
         pub retry_after_ms: Option<u64>,
         pub connections: usize,
         pub active_streams: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inbound: Option<IrohPoolStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub outbound: Option<IrohPoolStatus>,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohPoolStatus {
+        pub connections: usize,
+        pub draining: usize,
+        pub max_connections: usize,
+        pub high_water_mark: usize,
+        pub handshakes: usize,
+        pub max_handshakes: usize,
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,6 +250,10 @@ pub mod local {
         pub node_id: NodeId,
         pub default_id: NodeId,
         pub endpoint_id: String,
+        #[serde(default)]
+        pub direction: String,
+        #[serde(default)]
+        pub draining: bool,
         pub path: String,
         pub age_ms: u64,
         pub active_streams: usize,

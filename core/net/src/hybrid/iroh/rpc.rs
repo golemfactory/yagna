@@ -33,8 +33,9 @@ pub(super) struct Session {
     pub remote: Party,
     pub initiated: bool,
     pub created: Instant,
-    pub outgoing: Cell<usize>,
-    pub incoming: Cell<usize>,
+    pub idle_since: Cell<Instant>,
+    pub draining: Cell<bool>,
+    streams: Cell<usize>,
     pub sent: Cell<u64>,
     pub received: Cell<u64>,
 }
@@ -47,11 +48,16 @@ impl Session {
             remote,
             initiated,
             created: Instant::now(),
-            outgoing: Cell::new(0),
-            incoming: Cell::new(0),
+            idle_since: Cell::new(Instant::now()),
+            draining: Cell::new(false),
+            streams: Cell::new(0),
             sent: Cell::new(0),
             received: Cell::new(0),
         })
+    }
+
+    pub fn active(&self) -> usize {
+        self.streams.get()
     }
 
     pub fn path(&self) -> &'static str {
@@ -72,9 +78,16 @@ impl Session {
             node_id: self.remote.acting,
             default_id: self.remote.default,
             endpoint_id: self.conn.remote_id().to_string(),
+            direction: if self.initiated {
+                "outbound"
+            } else {
+                "inbound"
+            }
+            .into(),
+            draining: self.draining.get(),
             path: self.path().into(),
             age_ms: self.created.elapsed().as_millis() as u64,
-            active_streams: self.outgoing.get() + self.incoming.get(),
+            active_streams: self.active(),
             sent_bytes: self.sent.get(),
             received_bytes: self.received.get(),
             rtt_ms: self
@@ -87,8 +100,10 @@ impl Session {
     }
 
     pub async fn open(self: &Rc<Self>, permit: OwnedSemaphorePermit) -> Result<RpcStream> {
+        ensure!(!self.draining.get(), "session retiring");
         let (tx, rx) = self.conn.open_bi().await?;
-        Ok(RpcStream::new(self.clone(), tx, rx, permit, true))
+        ensure!(!self.draining.get(), "session retiring");
+        Ok(RpcStream::new(self.clone(), tx, rx, permit))
     }
 }
 
@@ -97,14 +112,15 @@ pub(crate) struct RpcStream {
     tx: SendStream,
     rx: RecvStream,
     _permit: OwnedSemaphorePermit,
-    outbound: bool,
     finished: bool,
 }
 
 impl Drop for RpcStream {
     fn drop(&mut self) {
-        let count = self.counter();
-        count.set(count.get() - 1);
+        self.session.streams.set(self.session.active() - 1);
+        if self.session.active() == 0 {
+            self.session.idle_since.set(Instant::now());
+        }
         if !self.finished {
             let _ = self.tx.reset(1u32.into());
             let _ = self.rx.stop(1u32.into());
@@ -138,25 +154,14 @@ impl RpcStream {
         tx: SendStream,
         rx: RecvStream,
         permit: OwnedSemaphorePermit,
-        outbound: bool,
     ) -> Self {
-        let this = Self {
+        session.streams.set(session.active() + 1);
+        Self {
             session,
             tx,
             rx,
             _permit: permit,
-            outbound,
             finished: false,
-        };
-        this.counter().set(this.counter().get() + 1);
-        this
-    }
-
-    fn counter(&self) -> &Cell<usize> {
-        if self.outbound {
-            &self.session.outgoing
-        } else {
-            &self.session.incoming
         }
     }
 
@@ -339,8 +344,9 @@ pub(super) async fn serve(
         tokio::select! {
             accepted=session.conn.accept_bi(),if reads.len()<super::STREAMS as usize=>{
                 let Ok((tx,rx))=accepted else{break;};
+                if session.draining.get() {drop((tx,rx));continue;}
                 let Ok(permit)=capacity.clone().try_acquire_owned() else{drop((tx,rx));continue;};
-                let stream=RpcStream::new(session.clone(),tx,rx,permit,false);
+                let stream=RpcStream::new(session.clone(),tx,rx,permit);
                 reads.push_back(timeout(READ_TIMEOUT,stream.request()));
             }
             next=reads.next(),if !reads.is_empty()=>{
@@ -355,7 +361,10 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid::iroh::auth;
+    use crate::hybrid::iroh::{
+        auth,
+        pool::{Budget, Pool, Settings},
+    };
     use ::iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
     use futures::channel::mpsc;
     use tokio::sync::Notify;
@@ -426,12 +435,34 @@ mod tests {
             let outbound = outbound.unwrap();
             let (a, caller) = test_identity(1);
             let (b, target) = test_identity(2);
+            let config = Settings::read(|key| {
+                (key == "YA_NET_IROH_INBOUND_MAX_CONNECTIONS").then(|| "1".into())
+            });
+            let inbound_budget = Budget::new(config.inbound);
+            let outbound_budget = Budget::new(config.outbound);
+            let mut pool = Pool::default();
+            let mut lease = None;
             let (left, right) = futures::join!(
-                auth::authenticate(&outbound, client.id(), &a, Some((caller, target)), |id| id
-                    == caller
-                    || id == a.default_node_id()),
-                auth::authenticate(&inbound, server.id(), &b, None, |id| id == target
-                    || id == b.default_node_id()),
+                auth::authenticate(
+                    &outbound,
+                    client.id(),
+                    &a,
+                    Some((caller, target)),
+                    |id| id == caller || id == a.default_node_id(),
+                    |_| panic!("unexpected admission")
+                ),
+                auth::authenticate(
+                    &inbound,
+                    server.id(),
+                    &b,
+                    None,
+                    |id| id == target || id == b.default_node_id(),
+                    |id| {
+                        lease = pool.reserve_peer(id, client.id(), config.per_peer);
+                        ensure!(lease.is_some());
+                        Ok(())
+                    }
+                ),
             );
             let (left, right) = (left.unwrap(), right.unwrap());
             assert_eq!(left.local, right.remote);
@@ -440,6 +471,13 @@ mod tests {
             assert_eq!(left.remote.acting, target);
             let from = Session::new(outbound, left.local, left.remote, true);
             let to = Session::new(inbound, right.local, right.remote, false);
+            pool.insert(to.clone(), inbound_budget.reserve().unwrap(), lease);
+            let mut caller_pool = Pool::default();
+            caller_pool.insert(from.clone(), outbound_budget.reserve().unwrap(), None);
+            assert!(pool
+                .reserve_peer(a.default_node_id(), client.id(), 1)
+                .is_none());
+            assert!(pool.get((target, caller)).is_some());
             let capacity = Arc::new(Semaphore::new(4));
             let started = Rc::new(Notify::new());
             let release = Rc::new(Notify::new());
@@ -485,9 +523,22 @@ mod tests {
             futures::join!(ping(&from, &capacity, "slow"), async {
                 started.notified().await;
                 assert_eq!(from.snapshot().active_streams, 1);
+                // The only inbound slot is over the watermark. It cannot
+                // rotate while the slow request holds it.
+                pool.sweep(&config, to.created + config.min_idle);
+                assert!(pool.get((target, caller)).is_some());
                 ping(&from, &capacity, "fast").await;
                 ping(&to, &capacity, "reverse").await;
                 assert_eq!(from.snapshot().active_streams, 1);
+                // Sustained saturation and age retire sessions without cutting
+                // off the active request in either direction.
+                pool.sweep(&config, to.created + config.min_idle + config.sweep);
+                caller_pool.sweep(&config, from.created + config.lifetime);
+                assert!(from.draining.get());
+                assert!(caller_pool.get((caller, target)).is_none());
+                assert!(to.draining.get());
+                assert!(pool.get((target, caller)).is_none());
+                assert!(inbound_budget.reserve().is_err());
                 release.notify_one();
             });
             assert_eq!(from.snapshot().active_streams, 0);
@@ -495,6 +546,20 @@ mod tests {
             assert_eq!(from.snapshot().sent_bytes, to.snapshot().received_bytes);
             assert_eq!(to.snapshot().sent_bytes, from.snapshot().received_bytes);
             assert_eq!(capacity.available_permits(), 4);
+            pool.sweep(
+                &config,
+                Instant::now() + config.lifetime + Duration::from_secs(2),
+            );
+            assert!(pool.iter().next().is_none());
+            caller_pool.sweep(
+                &config,
+                Instant::now() + config.lifetime + Duration::from_secs(2),
+            );
+            assert!(caller_pool.iter().next().is_none());
+            assert!(inbound_budget.reserve().is_ok());
+            assert!(pool
+                .reserve_peer(a.default_node_id(), client.id(), 1)
+                .is_some());
             for worker in workers {
                 worker.abort();
             }

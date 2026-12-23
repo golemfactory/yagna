@@ -123,6 +123,7 @@ pub(super) struct Router {
     #[cfg(feature = "iroh")]
     pub iroh: Option<super::iroh::Runtime>,
     queues: Rc<RefCell<HashMap<Key, Rc<Admission>>>>,
+    max_queues: usize,
     queued_bytes: Arc<Semaphore>,
 }
 
@@ -152,8 +153,15 @@ impl Router {
         state: State,
         #[cfg(feature = "iroh")] iroh: Option<super::iroh::Runtime>,
     ) -> Self {
+        let max_queues: usize = 256;
+        #[cfg(feature = "iroh")]
+        let max_queues = max_queues.max(
+            iroh.as_ref()
+                .map_or(0, super::iroh::Runtime::outbound_limit),
+        );
         Self {
             client,
+            max_queues,
             book: state.book.clone(),
             state,
             #[cfg(feature = "iroh")]
@@ -281,11 +289,10 @@ impl Router {
 
     fn queue(&self, key: Key) -> Result<Rc<Admission>> {
         let mut queues = self.queues.borrow_mut();
-        queues.retain(|_, g| Rc::strong_count(g) > 1);
-        ensure!(
-            queues.len() < 256 || queues.contains_key(&key),
-            "too many pending routes"
-        );
+        if queues.len() >= self.max_queues && !queues.contains_key(&key) {
+            queues.retain(|_, g| Rc::strong_count(g) > 1);
+            ensure!(queues.len() < self.max_queues, "too many pending routes");
+        }
         let gate = queues.entry(key).or_default();
         ensure!(Rc::strong_count(gate) <= 64, "route queue full");
         Ok(gate.clone())

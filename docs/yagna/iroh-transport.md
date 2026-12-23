@@ -414,21 +414,70 @@ only for unsent or new calls. Drain active work before planned route changes.
 Execution order across an ambiguous failure and exactly-once execution are
 outside this guarantee.
 
+### Connection budgets
+
+The [connection pool](../../core/net/src/hybrid/iroh/pool.rs) charges
+each connection to its initiator for its entire life. An inbound session
+can carry outbound calls without consuming an outbound connection slot.
+The daemon reserves slots before authentication and releases them on
+failure, cancellation or removal. It reserves capacity separately for
+inbound and outbound handshakes. The outgoing setup deadline of five
+seconds includes waiting for a handshake slot.
+
+Set these variables on the daemon and restart it. All settings take
+integer values. Invalid values produce a warning and use the default
+for that setting. The default high water mark is 75% of the configured
+maximum, rounded down. Default concurrency and per-peer limits are
+capped at the corresponding connection maximum.
+
+| Environment variable | Default | Range |
+| --- | ---: | --- |
+| `YA_NET_IROH_INBOUND_MAX_CONNECTIONS` | 64 | 1–65536 |
+| `YA_NET_IROH_OUTBOUND_MAX_CONNECTIONS` | 4096 | 1–65536 |
+| `YA_NET_IROH_INBOUND_HIGH_WATER_MARK` | 48 | 0 to inbound maximum minus one |
+| `YA_NET_IROH_OUTBOUND_HIGH_WATER_MARK` | 3072 | 0 to outbound maximum minus one |
+| `YA_NET_IROH_INBOUND_MAX_HANDSHAKES` | 8 | 1 to the smaller of 1024 and the inbound maximum |
+| `YA_NET_IROH_OUTBOUND_MAX_HANDSHAKES` | 32 | 1 to the smaller of 1024 and the outbound maximum |
+| `YA_NET_IROH_INBOUND_PER_PEER` | 4 | 1 to the inbound maximum |
+| `YA_NET_IROH_POOL_SWEEP_SECS` | 5 | 1–300 |
+| `YA_NET_IROH_POOL_MIN_IDLE_SECS` | 10 | 0–3600 |
+| `YA_NET_IROH_SESSION_LIFETIME_SECS` | 1800 | 1–86400 |
+
+Each sweep considers the two directions separately. Above the high water
+mark it closes up to one eighth of the excess, rounded up, starting with
+the least recently used idle sessions. An eligible session has no RPC
+streams and has been idle for at least the configured minimum. At 64
+inbound sessions with the default settings the first sweep can close
+two idle connections. It leaves the outbound pool alone.
+
+At the hard limit, a new arrival cannot displace an existing connection.
+A full inbound pool with no idle candidates starts draining the oldest
+session once it is at least one sweep interval older than the minimum
+idle duration. This prevents short repeated calls from keeping all slots.
+The daemon waits for that slot to clear before forcing another such
+rotation. It checks the per-peer limit independently for a verified Golem
+default ID and an Iroh endpoint ID. Aliases share the default ID's budget.
+Separate identities on separate endpoints can still compete for slots.
+
+The lifetime check runs on each sweep. A draining session takes no new
+calls. Existing calls can finish. The daemon closes the session on a later
+sweep when it has no active streams and has been idle for at least one
+second. Explicit disconnect, identity changes and connection failures can
+still interrupt calls. The hard limit counts sessions that are draining.
+A local `connection-limit` does not trigger a peer failure backoff. An
+unsent automatic request can fall back to ya-relay.
+
+The limits describe capacity. Actual throughput and memory use depend on
+the workload. The RPC limits remain 16 streams per connection per direction
+and 32 inbound plus 32 outbound RPC streams across the daemon. The router
+allows up to the larger of 256 and the outbound connection maximum in
+pending route queues, with a shared 64 MiB limit on queued frame bytes.
+See [CLI diagnostics](iroh-cli.md#inspect-connection-budgets).
+
 ### Resource limits and observability
 
-Admit work before spawning tasks. Limit pending handshakes globally and by
-source, then by authenticated endpoint and Golem ID. Rate-limit signature
-work. Apply handshake and partial-frame deadlines. After authentication,
-increase the [incoming stream limit](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.set_max_concurrent_bi_streams)
-on both sides. For a budget of N concurrent calls per direction, allow N + 1
-incoming streams on S to include the control stream and N on C. Disable
-unidirectional streams and application datagrams. Bound QUIC windows,
-queued frames, aggregate bytes and in-flight calls independently.
-Await capacity instead of spawning one task per blocked send. Keep separate
-budgets for reads and writes so a slow reader cannot exhaust both.
-
-Select frame and queue budgets from current GSB payload fixtures and CI
-memory measurements before enabling RPCs. Route oversized outbound requests
+Check the 4 MiB frame limit and queue budgets against GSB payload fixtures
+and CI memory measurements before rollout. Route oversized outbound requests
 through ya-relay before submission when possible. A reply that exceeds
 the protocol limit fails on the original path. Validate large streaming
 replies before enabling the transport for their callers.

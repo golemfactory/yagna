@@ -108,6 +108,31 @@ ya-relay. Human output adds a compact Iroh section. In JSON, use
   separately. Each connection also has a control stream that is excluded
   from the count. Zero active streams is normal after a ping finishes.
 
+### Inspect connection budgets
+
+```sh
+yagna --json net status --details | jq '.iroh | {connections, activeStreams, inbound, outbound}'
+yagna --json net sessions --details | jq '.irohConnections[] | {nodeId, direction, draining, activeStreams}'
+```
+
+Each direction reports `connections`, `draining`, `highWaterMark`,
+`maxConnections`, `handshakes` and `maxHandshakes`. The direction identifies
+who opened the connection. Either side can start an RPC. A draining
+connection counts towards the maximum until its last RPC finishes and
+the daemon retires the connection. Pending setup can reserve slots before
+the connections appear in the authenticated session counts.
+
+A requestor that needs a larger pool can set these variables before starting
+the daemon. Check available memory and relay capacity under a representative
+load. See the [connection budgets](iroh-transport.md#connection-budgets)
+for all settings and the rotation policy.
+
+```sh
+export YA_NET_IROH_OUTBOUND_MAX_CONNECTIONS=8192
+export YA_NET_IROH_OUTBOUND_HIGH_WATER_MARK=6144
+export YA_NET_IROH_OUTBOUND_MAX_HANDSHAKES=64
+```
+
 ### `net find <node-id>`
 
 The `endpoints` and `encryption` fields describe ya-relay. The optional

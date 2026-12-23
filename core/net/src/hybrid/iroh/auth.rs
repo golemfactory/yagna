@@ -144,6 +144,7 @@ pub(super) async fn authenticate(
     crypto: &impl CryptoProvider,
     outgoing: Option<(NodeId, NodeId)>,
     allowed: impl Fn(NodeId) -> bool,
+    admit_inbound: impl FnOnce(NodeId) -> Result<()>,
 ) -> Result<Authenticated> {
     let peer = connection.remote_id();
     ensure!(
@@ -215,6 +216,7 @@ pub(super) async fn authenticate(
         );
         let proofs = receive(&mut rx, 3, remote.ids().count() * 65).await?;
         transcript.verify(1, remote, &proofs)?;
+        admit_inbound(remote.default)?;
         ensure!(allowed(default) && allowed(target), "identity changed");
         let proof = transcript.prove(crypto, 2, local).await?;
         ensure!(allowed(default) && allowed(target), "identity changed");

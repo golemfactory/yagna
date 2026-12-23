@@ -239,10 +239,13 @@ impl NetCommand {
                         .collect(),
                 };
                 if details {
-                    quic.columns.push("Endpoint".into());
+                    quic.columns
+                        .extend(["Endpoint", "Direction", "Draining"].map(String::from));
                     for (row, conn) in quic.values.iter_mut().zip(connections) {
                         if let Value::Array(values) = row {
                             values.push(conn.endpoint_id.into());
+                            values.push(conn.direction.into());
+                            values.push(conn.draining.into());
                         }
                     }
                 }
