@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use ::iroh::endpoint::{Connection, RecvStream, SendStream};
 use anyhow::{bail, ensure, Context, Result};
-use futures::{stream::FuturesOrdered, SinkExt, StreamExt};
+use futures::{stream::FuturesOrdered, StreamExt};
+use prost::Message;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use ya_core_model::{net::local::IrohSession, NodeId};
@@ -24,7 +25,41 @@ pub(crate) const MAX_FRAME: usize = 4 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+const CONNECTION_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const BUFFER_BYTES: usize = 64 * 1024 * 1024;
+type Reservation = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+#[derive(Clone)]
+pub(super) struct Buffers {
+    rx: Arc<Semaphore>,
+    tx: Arc<Semaphore>,
+}
+
+impl Buffers {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            rx: Arc::new(Semaphore::new(bytes)),
+            tx: Arc::new(Semaphore::new(bytes)),
+        }
+    }
+}
+
+// A saturated connection must wait for its own quota before competing for
+// shared capacity. Cancellation releases both reservations.
+async fn reserve(
+    local: &Arc<Semaphore>,
+    global: &Arc<Semaphore>,
+    bytes: usize,
+) -> Result<Reservation> {
+    ensure!(bytes <= MAX_FRAME, "oversized frame");
+    let local = local.clone().acquire_many_owned(bytes as u32).await?;
+    let global = global.clone().acquire_many_owned(bytes as u32).await?;
+    Ok((local, global))
+}
+
 pub(super) struct Session {
+    global: Buffers,
+    local: Buffers,
     pub conn: Connection,
     pub auth: Authenticated,
     pub initiated: bool,
@@ -43,8 +78,15 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn new(conn: Connection, auth: Authenticated, initiated: bool) -> Rc<Self> {
+    pub fn new(
+        conn: Connection,
+        auth: Authenticated,
+        initiated: bool,
+        global: Buffers,
+    ) -> Rc<Self> {
         Rc::new(Self {
+            global,
+            local: Buffers::new(CONNECTION_BYTES),
             conn,
             auth,
             initiated,
@@ -120,6 +162,11 @@ impl Session {
         }
         tx.finish()?;
         ensure!(rx.read(&mut [0]).await?.is_none(), "trailing GOAWAY data");
+        // Closing QUIC before the last FIN is acknowledged can strand the peer.
+        ensure!(tx.stopped().await?.is_none(), "GOAWAY stopped");
+        while self.active() != 0 {
+            self.idle.notified().await;
+        }
         self.drained.set(true);
         Ok(())
     }
@@ -180,13 +227,13 @@ impl Session {
         }
     }
 
-    pub async fn open(self: &Rc<Self>, pair: Pair, capacity: Arc<Semaphore>) -> Result<RpcStream> {
+    pub async fn open(self: &Rc<Self>, pair: Pair, bytes: usize) -> Result<RpcStream> {
         ensure!(
             !self.draining.get() && self.auth.allows(pair.0, pair.1),
             "session retiring"
         );
+        let permit = reserve(&self.local.tx, &self.global.tx, bytes).await?;
         let (tx, rx) = self.conn.open_bi().await?;
-        let permit = capacity.clone().acquire_owned().await?;
         ensure!(
             !self.draining.get() && self.auth.allows(pair.0, pair.1),
             "session retiring"
@@ -198,7 +245,7 @@ impl Session {
             tx,
             rx,
             Some(permit),
-            Some((pair, capacity)),
+            Some(pair),
         ))
     }
 }
@@ -207,9 +254,9 @@ pub(crate) struct RpcStream {
     session: Rc<Session>,
     tx: SendStream,
     rx: RecvStream,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Reservation>,
     finished: bool,
-    outgoing: Option<(Pair, Arc<Semaphore>)>,
+    outgoing: Option<Pair>,
 }
 
 impl Drop for RpcStream {
@@ -230,6 +277,27 @@ fn frame_length(header: [u8; 4]) -> Result<usize> {
     let len = u32::from_be_bytes(header) as usize;
     ensure!((1..=MAX_FRAME - 4).contains(&len), "invalid GSB frame size");
     Ok(len)
+}
+
+// Check the protobuf envelope size before allocating a second copy of the
+// payload. The RPC has already run, so a large reply must terminate explicitly.
+fn bounded_reply(reply: GsbMessage) -> Result<(GsbMessage, usize, bool)> {
+    let mut packet = ya_sb_proto::Packet {
+        packet: Some(reply),
+    };
+    let oversized = packet.encoded_len() > MAX_FRAME - 4;
+    let Some(GsbMessage::CallReply(response)) = packet.packet.as_mut() else {
+        bail!("expected a GSB reply")
+    };
+    if oversized {
+        response.data = b"Iroh reply exceeds the 4 MiB frame limit".to_vec();
+        response.code = CallReplyCode::ServiceFailure as i32;
+        response.reply_type = CallReplyType::Full as i32;
+    }
+    let full = response.reply_type == CallReplyType::Full as i32;
+    let size = packet.encoded_len() + 4;
+    ensure!(size <= MAX_FRAME, "oversized error reply");
+    Ok((packet.packet.unwrap(), size, full))
 }
 
 fn destination(request: &CallRequest) -> Result<Pair> {
@@ -257,8 +325,8 @@ impl RpcStream {
         session: Rc<Session>,
         tx: SendStream,
         rx: RecvStream,
-        permit: Option<OwnedSemaphorePermit>,
-        outgoing: Option<(Pair, Arc<Semaphore>)>,
+        permit: Option<Reservation>,
+        outgoing: Option<Pair>,
     ) -> Self {
         session.streams.set(session.active() + 1);
         Self {
@@ -271,16 +339,28 @@ impl RpcStream {
         }
     }
 
-    async fn read(&mut self) -> Result<GsbMessage> {
+    // Never charge a global buffer for an incomplete length prefix. Inbound
+    // calls reserve in stream order so a later request cannot hold the bytes
+    // the head of FuturesOrdered still needs.
+    async fn header(&mut self, wait: Duration) -> Result<[u8; 4]> {
         let mut header = [0; 4];
-        self.rx.read_exact(&mut header).await?;
-        let len = frame_length(header)?;
-        if let Some((_, capacity)) = &self.outgoing {
-            self.permit = Some(capacity.clone().acquire_owned().await?);
-        }
-        let mut data = vec![0; 4 + len];
+        timeout(wait, self.rx.read_exact(&mut header)).await??;
+        let size = 4 + frame_length(header)?;
+        self.permit = Some(reserve(&self.session.local.rx, &self.session.global.rx, size).await?);
+        Ok(header)
+    }
+
+    async fn body(&mut self, header: [u8; 4]) -> Result<GsbMessage> {
+        let mut data = vec![0; 4 + frame_length(header)?];
         data[..4].copy_from_slice(&header);
-        timeout(READ_TIMEOUT, self.rx.read_exact(&mut data[4..])).await??;
+        let mut rest = &mut data[4..];
+        while !rest.is_empty() {
+            let n = timeout(READ_TIMEOUT, self.rx.read(rest))
+                .await??
+                .context("truncated GSB frame")?;
+            ensure!(n > 0, "empty GSB read");
+            rest = &mut rest[n..];
+        }
         self.session
             .received
             .set(self.session.received.get() + data.len() as u64);
@@ -312,17 +392,19 @@ impl RpcStream {
         data: Vec<u8>,
         budget: Option<OwnedSemaphorePermit>,
         id: &str,
-        mut replies: Option<BusSender>,
+        replies: Option<BusSender>,
     ) -> Result<()> {
-        let (pair, _) = self.outgoing.as_ref().context("not an outgoing stream")?;
+        let pair = self.outgoing.context("not an outgoing stream")?;
         ensure!(self.session.auth.allows(pair.0, pair.1), "stale delegation");
         self.write(&data).await?;
         self.tx.finish()?;
         drop((data, budget, self.permit.take()));
-        if let Some(tx) = replies.as_mut() {
+        if let Some(tx) = replies {
             loop {
-                let GsbMessage::CallReply(reply) = timeout(IDLE_TIMEOUT, self.read()).await??
-                else {
+                // A slow local sink waits here without occupying RX or TX bytes.
+                let delivery = timeout(IDLE_TIMEOUT, tx.reserve()).await??;
+                let header = self.header(IDLE_TIMEOUT).await?;
+                let GsbMessage::CallReply(reply) = self.body(header).await? else {
                     bail!("unexpected packet")
                 };
                 ensure!(reply.request_id == id, "unexpected reply id");
@@ -357,7 +439,7 @@ impl RpcStream {
                 // A full reply and its FIN have already arrived. Cancellation
                 // of the local receiver must not reset a completed QUIC stream.
                 self.finished = full;
-                timeout(IDLE_TIMEOUT, tx.send(chunk)).await??;
+                delivery.send(chunk);
                 self.permit.take();
                 if full {
                     break;
@@ -370,12 +452,19 @@ impl RpcStream {
         Ok(())
     }
 
-    async fn request(mut self) -> Result<(Self, CallRequest)> {
-        let GsbMessage::CallRequest(request) = self.read().await? else {
+    async fn request(mut self, header: [u8; 4]) -> Result<(Self, CallRequest)> {
+        let GsbMessage::CallRequest(request) = self.body(header).await? else {
             bail!("expected request")
         };
         self.fin().await?;
         Ok((self, request))
+    }
+
+    async fn send_reply(&mut self, reply: GsbMessage) -> Result<bool> {
+        let (reply, bytes, full) = bounded_reply(reply)?;
+        let _credit = reserve(&self.session.local.tx, &self.session.global.tx, bytes).await?;
+        self.write(&codec::encode_message(reply)?).await?;
+        Ok(full)
     }
 
     fn finish_reply(&mut self) -> Result<()> {
@@ -400,10 +489,8 @@ impl RpcStream {
                 let error = codec::reply_err(&id, format!("Unknown address: {}", request.address));
                 tokio::task::spawn_local(async move {
                     let _active = active;
-                    if let Ok(frame) = codec::encode_message(error) {
-                        if self.write(&frame).await.is_ok() {
-                            let _ = self.finish_reply();
-                        }
+                    if self.send_reply(error).await.is_ok() {
+                        let _ = self.finish_reply();
                     }
                 });
             }
@@ -442,9 +529,7 @@ impl RpcStream {
                         Some(Err(e)) => codec::reply_err(&id, e),
                         None => codec::reply_eos(&id),
                     };
-                    let full = matches!(&reply,GsbMessage::CallReply(r) if r.reply_type==CallReplyType::Full as i32);
-                    self.write(&codec::encode_message(reply)?).await?;
-                    if full {
+                    if self.send_reply(reply).await? {
                         break;
                     }
                 }
@@ -458,12 +543,7 @@ impl RpcStream {
     }
 }
 
-pub(super) async fn serve(
-    session: Rc<Session>,
-    state: State,
-    book: RouteBook,
-    capacity: Arc<Semaphore>,
-) {
+pub(super) async fn serve(session: Rc<Session>, state: State, book: RouteBook) {
     let mut reads = FuturesOrdered::new();
     let goaway = session.goaway();
     tokio::pin!(goaway);
@@ -471,7 +551,7 @@ pub(super) async fn serve(
     loop {
         // Keep one pending accept across completed reads. Cancelling it after
         // accept_bi would reset an already submitted request waiting for space.
-        let waiting_for_capacity = Cell::new(false);
+        let admitted = Cell::new(false);
         let accept = async {
             let (tx, rx) = session.conn.accept_bi().await?;
             // A stream beyond an announced cutoff must not restart the idle timer.
@@ -480,9 +560,11 @@ pub(super) async fn serve(
             }
             // Count an accepted stream as active even before it gets a permit.
             let mut stream = RpcStream::new(session.clone(), tx, rx, None, None);
-            waiting_for_capacity.set(true);
-            stream.permit = Some(capacity.clone().acquire_owned().await?);
-            Ok::<_, anyhow::Error>(Some(stream))
+            admitted.set(true);
+            let Ok(header) = stream.header(READ_TIMEOUT).await else {
+                return Ok(None);
+            };
+            Ok::<_, anyhow::Error>(Some((stream, header)))
         };
         tokio::pin!(accept);
         loop {
@@ -496,20 +578,22 @@ pub(super) async fn serve(
                         session.drain();
                         metrics::counter!("net.iroh.goaway_failed", 1);
                         log::debug!("Iroh GOAWAY failed: {err}");
+                    } else {
+                        return;
                     }
                 }
                 accepted = &mut accept, if reads.len() < super::STREAMS as usize
-                    && (goaway_active || waiting_for_capacity.get()) => {
+                    && (goaway_active || admitted.get()) => {
                     let Ok(stream) = accepted else { return };
-                    let Some(stream) = stream else { break };
+                    let Some((stream,header)) = stream else { break };
                     // Credentials or the peer's cutoff may have changed while waiting.
                     if session.accepts(&stream.rx) {
-                        reads.push_back(timeout(READ_TIMEOUT, stream.request()));
+                        reads.push_back(stream.request(header));
                     }
                     break;
                 }
                 next = reads.next(), if !reads.is_empty() => {
-                    if let Some(Ok(Ok((stream, request)))) = next {
+                    if let Some(Ok((stream, request))) = next {
                         stream.dispatch(&state, request, &book);
                     }
                 }
@@ -526,8 +610,8 @@ mod tests {
         delegation::{now, History, Local, Party},
         pool::{Budget, Pool, Settings},
     };
+    use crate::hybrid::service::bus_channel;
     use ::iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
-    use futures::channel::mpsc;
     use tokio::sync::Notify;
     use ya_core_model::net::{self, GsbRemotePing};
     use ya_relay_client::crypto::FallbackCryptoProvider;
@@ -553,8 +637,8 @@ mod tests {
             .unwrap()
     }
 
-    async fn ping(session: &Rc<Session>, capacity: &Arc<Semaphore>, pair: Pair, id: &str) {
-        let stream = session.open(pair, capacity.clone()).await.unwrap();
+    async fn ping(session: &Rc<Session>, pair: Pair, id: &str) {
+        let stream = session.open(pair, MAX_FRAME).await.unwrap();
         ping_on(stream, pair, id).await;
     }
 
@@ -572,7 +656,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = bus_channel();
         stream.submit(data, None, id, Some(tx)).await.unwrap();
         let Some(ResponseChunk::Full(reply)) = rx.next().await else {
             panic!("missing GSB reply");
@@ -582,11 +666,7 @@ mod tests {
         assert_eq!(response.unwrap(), GsbRemotePing {});
     }
 
-    async fn unknown_service_returns_bad_request(
-        session: &Rc<Session>,
-        capacity: &Arc<Semaphore>,
-        pair: Pair,
-    ) {
+    async fn unknown_service_returns_bad_request(session: &Rc<Session>, pair: Pair) {
         let data = codec::encode_request(
             pair.0,
             format!("/net/{}/missing", pair.1),
@@ -595,9 +675,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = bus_channel();
         session
-            .open(pair, capacity.clone())
+            .open(pair, data.len())
             .await
             .unwrap()
             .submit(data, None, "missing", Some(tx))
@@ -673,35 +753,43 @@ mod tests {
         pair: Pair,
     ) {
         let state = State::new(to.auth.local.ids.iter().copied(), Default::default());
-        let reads = Arc::new(Semaphore::new(0));
-        let writes = Arc::new(Semaphore::new(1));
-        let worker = tokio::task::spawn_local(serve(
-            to.clone(),
-            state.clone(),
-            state.book.clone(),
-            reads.clone(),
-        ));
-        futures::join!(
-            unknown_service_returns_bad_request(from, &writes, pair),
-            async {
-                // Hold the only request between QUIC admission and frame allocation.
-                while to.active() == 0 {
-                    tokio::task::yield_now().await;
-                }
-                // A truncated header exercises the control failure path without
-                // waiting ten seconds for the equivalent missing-header timeout.
-                let mut control = from.conn.open_uni().await.unwrap();
-                control.write_all(&[1]).await.unwrap();
-                control.finish().unwrap();
-                while !to.draining.get() {
-                    assert!(!worker.is_finished());
-                    tokio::task::yield_now().await;
-                }
-                assert!(!to.drained.get());
-                assert!(!to.can_close(Instant::now() + 3 * READ_TIMEOUT));
-                reads.add_permits(1);
+        let worker = tokio::task::spawn_local(serve(to.clone(), state.clone(), state.book.clone()));
+        let (mut prefix, _rx) = from.conn.open_bi().await.unwrap();
+        prefix.write_all(&[0]).await.unwrap();
+        while to.active() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(to.global.rx.available_permits(), BUFFER_BYTES);
+        assert_eq!(to.local.rx.available_permits(), CONNECTION_BYTES);
+        prefix.reset(1u32.into()).unwrap();
+        while to.active() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let held = to
+            .global
+            .rx
+            .clone()
+            .acquire_many_owned(BUFFER_BYTES as u32)
+            .await
+            .unwrap();
+        futures::join!(unknown_service_returns_bad_request(from, pair), async {
+            // Hold the only request between QUIC admission and frame allocation.
+            while to.active() == 0 {
+                tokio::task::yield_now().await;
             }
-        );
+            // A truncated header exercises the control failure path without
+            // waiting ten seconds for the equivalent missing-header timeout.
+            let mut control = from.conn.open_uni().await.unwrap();
+            control.write_all(&[1]).await.unwrap();
+            control.finish().unwrap();
+            while !to.draining.get() {
+                assert!(!worker.is_finished());
+                tokio::task::yield_now().await;
+            }
+            assert!(!to.drained.get());
+            assert!(!to.can_close(Instant::now() + 3 * READ_TIMEOUT));
+            drop(held);
+        });
         assert_eq!(to.active(), 0);
         let idle = to.idle_since.get();
         assert!(!to.can_close(idle + READ_TIMEOUT));
@@ -756,7 +844,7 @@ mod tests {
                 assert!(left.allows(caller, target));
                 assert!(right.allows(target, caller));
                 assert!(incoming.known(local.party.stamp, caller, now()));
-                let session = Session::new(accept, right, false);
+                let session = Session::new(accept, right, false, Buffers::new(BUFFER_BYTES));
                 let selected = pool.install(
                     session.clone(),
                     slots.clone().try_acquire_owned().unwrap(),
@@ -765,7 +853,7 @@ mod tests {
                 assert!(Rc::ptr_eq(&session, &selected));
                 assert!(Rc::ptr_eq(&pool.get((target, caller)).unwrap(), &session));
                 sessions.push(session);
-                connections.push(Session::new(dial, left, true));
+                connections.push(Session::new(dial, left, true, Buffers::new(BUFFER_BYTES)));
             }
             assert!(sessions[0].draining.get());
             assert!(sessions[0].conn.close_reason().is_none());
@@ -777,6 +865,20 @@ mod tests {
                 &pool.get((target, caller)).unwrap(),
                 &sessions[2]
             ));
+            // Below the high water mark a single outbound session still ages out.
+            let config = Settings::read(|_| None);
+            let mut quiet = Pool::default();
+            let first = &connections[0];
+            quiet.insert(
+                first.clone(),
+                slots.clone().try_acquire_owned().unwrap(),
+                None,
+            );
+            let expiry = first.idle_since.get() + config.max_idle;
+            quiet.sweep(&config, expiry - Duration::from_secs(1));
+            assert!(!first.draining.get());
+            quiet.sweep(&config, expiry);
+            assert!(first.draining.get());
             failed_goaway_preserves_admitted_call(&connections[2], &sessions[2], (caller, target))
                 .await;
             pool.close_all();
@@ -848,8 +950,8 @@ mod tests {
             assert!(left.allows(a_id, b_id));
             assert!(!right.allows(target, NodeId::from([9; 20])));
             assert!(!right.allows(NodeId::from([8; 20]), caller));
-            let from = Session::new(outbound, left, true);
-            let to = Session::new(inbound, right, false);
+            let from = Session::new(outbound, left, true, Buffers::new(BUFFER_BYTES));
+            let to = Session::new(inbound, right, false, Buffers::new(BUFFER_BYTES));
             pool.insert(to.clone(), inbound_budget.reserve().unwrap(), lease);
             let mut caller_pool = Pool::default();
             caller_pool.insert(from.clone(), outbound_budget.reserve().unwrap(), None);
@@ -863,10 +965,9 @@ mod tests {
                 assert!(Rc::ptr_eq(&pool.get(pair).unwrap(), &to));
             }
             assert_eq!(pool.iter().count(), 1);
-            // Even a single frame permit must allow unrelated RPCs while a
-            // handler is waiting for its response.
-            let capacity = Arc::new(Semaphore::new(1));
-            let reads = Arc::new(Semaphore::new(1));
+            // Slow handlers do not hold frame bytes while waiting for a reply.
+            let capacity = from.global.tx.clone();
+            let reads = to.global.rx.clone();
             let started = Rc::new(Notify::new());
             let release = Rc::new(Notify::new());
             let signal = started.clone();
@@ -913,19 +1014,18 @@ mod tests {
                 let ids = &session.auth.local.ids;
                 let state = State::new(
                     ids.iter().copied(),
-                    ids.iter().copied().filter(|id| *id != caller).map(net::net_service).collect(),
+                    ids.iter()
+                        .copied()
+                        .filter(|id| *id != caller)
+                        .map(net::net_service)
+                        .collect(),
                 );
-                tokio::task::spawn_local(serve(
-                    session.clone(),
-                    state.clone(),
-                    state.book.clone(),
-                    reads.clone(),
-                ))
+                tokio::task::spawn_local(serve(session.clone(), state.clone(), state.book.clone()))
             };
             let workers = [respond(&from), respond(&to)];
-            unknown_service_returns_bad_request(&to, &capacity, (target, caller)).await;
+            unknown_service_returns_bad_request(&to, (target, caller)).await;
             tokio::select! {
-                _ = ping(&from, &capacity, (caller, target), "cancel") => panic!("unexpected reply"),
+                _ = ping(&from, (caller, target), "cancel") => panic!("unexpected reply"),
                 _ = cancelled.notified() => {}
             }
             // STOP_SENDING cancels the response pump long before the idle timeout.
@@ -933,25 +1033,29 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert_eq!(from.active(), 0);
-            futures::join!(ping(&from, &capacity, (caller, target), "slow"), async {
+            futures::join!(ping(&from, (caller, target), "slow"), async {
                 started.notified().await;
                 assert_eq!(from.snapshot().active_streams, 1);
                 // The only inbound slot is over the watermark. It cannot
                 // rotate while the slow request holds it.
                 pool.sweep(&config, to.created + config.min_idle);
                 assert!(pool.get((target, caller)).is_some());
-                assert_eq!(capacity.available_permits(), 1);
-                let held = reads.clone().acquire_owned().await.unwrap();
-                let fast = ping(&from, &capacity, (a_id, b_id), "fast");
+                assert_eq!(capacity.available_permits(), BUFFER_BYTES);
+                let held = reads
+                    .clone()
+                    .acquire_many_owned(BUFFER_BYTES as u32)
+                    .await
+                    .unwrap();
+                let fast = ping(&from, (a_id, b_id), "fast");
                 futures::pin_mut!(fast);
                 assert!(timeout(Duration::from_millis(50), &mut fast).await.is_err());
                 drop(held);
                 fast.await;
-                ping(&to, &capacity, (target, a_id), "reverse").await;
+                ping(&to, (target, a_id), "reverse").await;
                 assert_eq!(from.snapshot().active_streams, 1);
                 // Sustained saturation and age retire sessions without cutting
                 // off the active request in either direction.
-                let reserved = from.open((a_id, b_id), capacity.clone()).await.unwrap();
+                let reserved = from.open((a_id, b_id), MAX_FRAME).await.unwrap();
                 pool.sweep(&config, to.created + config.min_idle + config.sweep);
                 while from.remote_end.get().is_none() || to.remote_end.get().is_none() {
                     tokio::task::yield_now().await;
@@ -959,7 +1063,7 @@ mod tests {
                 assert!(from.draining.get());
                 // A request reserved before GOAWAY may arrive after it.
                 ping_on(reserved, (a_id, b_id), "fast").await;
-                assert!(from.open((caller, target), capacity.clone()).await.is_err());
+                assert!(from.open((caller, target), MAX_FRAME).await.is_err());
                 assert!(caller_pool.get((caller, target)).is_none());
                 assert!(to.draining.get());
                 assert!(pool.get((target, caller)).is_none());
@@ -970,11 +1074,12 @@ mod tests {
             assert_eq!(to.snapshot().active_streams, 0);
             assert_eq!(from.snapshot().sent_bytes, to.snapshot().received_bytes);
             assert_eq!(to.snapshot().sent_bytes, from.snapshot().received_bytes);
-            assert_eq!(capacity.available_permits(), 1);
-            assert_eq!(reads.available_permits(), 1);
-            while !from.drained.get() || !to.drained.get() {
-                tokio::task::yield_now().await;
+            assert_eq!(capacity.available_permits(), BUFFER_BYTES);
+            assert_eq!(reads.available_permits(), BUFFER_BYTES);
+            for worker in workers {
+                worker.await.unwrap();
             }
+            assert!(from.drained.get() && to.drained.get());
             pool.sweep(
                 &config,
                 Instant::now() + config.lifetime + Duration::from_secs(2),
@@ -987,13 +1092,47 @@ mod tests {
             assert!(caller_pool.iter().next().is_none());
             assert!(inbound_budget.reserve().is_ok());
             assert!(pool.reserve_peer(a_id, client.id(), 1).is_some());
-            for worker in workers {
-                worker.abort();
-            }
             futures::join!(client.close(), server.close());
         })
         .await
         .expect("GSB calls blocked each other");
+    }
+
+    #[test]
+    fn oversized_reply_is_a_terminal_gsb_error_even_if_only_framing_exceeds_the_limit() {
+        for len in [MAX_FRAME - 4, MAX_FRAME + 1] {
+            let reply = codec::reply_ok("id", ResponseChunk::Part(vec![0; len]));
+            let (reply, size, full) = bounded_reply(reply).unwrap();
+            assert!(full && size < 128);
+            let GsbMessage::CallReply(error) = reply else {
+                panic!("expected reply")
+            };
+            assert_eq!(error.code, CallReplyCode::ServiceFailure as i32);
+            assert_eq!(error.request_id, "id");
+            assert_eq!(codec::encode_reply(error).unwrap().len(), size);
+        }
+    }
+
+    #[actix_web::test]
+    async fn per_connection_byte_pressure_does_not_consume_global_or_tx_capacity() {
+        let local = Buffers::new(CONNECTION_BYTES);
+        let other = Buffers::new(CONNECTION_BYTES);
+        let global = Buffers::new(BUFFER_BYTES);
+        let a = reserve(&local.rx, &global.rx, MAX_FRAME).await.unwrap();
+        let b = reserve(&local.rx, &global.rx, MAX_FRAME).await.unwrap();
+        let waiting = reserve(&local.rx, &global.rx, 1);
+        futures::pin_mut!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(
+            global.rx.available_permits(),
+            BUFFER_BYTES - CONNECTION_BYTES
+        );
+        assert_eq!(global.tx.available_permits(), BUFFER_BYTES);
+        let _small = reserve(&other.rx, &global.rx, 100).await.unwrap();
+        assert_eq!(other.rx.available_permits(), CONNECTION_BYTES - 100);
+        drop((a, b));
+        drop(waiting.await.unwrap());
+        assert_eq!(local.rx.available_permits(), CONNECTION_BYTES);
     }
 
     #[test]

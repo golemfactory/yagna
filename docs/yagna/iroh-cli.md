@@ -97,7 +97,8 @@ ya-relay. Human output adds a compact Iroh section. In JSON, use
   `degraded`. Check `lastError` and `retryAfterMs` when startup fails.
   The setting belongs to the daemon. Central mode has no Iroh diagnostics.
 - **Relay selection** reports `golem-dns` for usable SRV records or
-  `public` for the production fallback. The list is empty for `pending`,
+  `public` for the production fallback. The `custom` source uses only the
+  HTTPS origins from `YA_NET_IROH_RELAY_URLS`. The list is empty for `pending`,
   `disabled` and `not-built`. Compare the configured `relayUrls` with
   the filtered `advertisedRelays` for the local endpoint.
 - **Publication** can be `none`, `pending`, `acknowledged`, `unsupported`,
@@ -107,6 +108,18 @@ ya-relay. Human output adds a compact Iroh section. In JSON, use
 - **Traffic** counts authenticated QUIC connections and active RPC streams
   separately. Each connection also has a control stream that is excluded
   from the count. Zero active streams is normal after a ping finishes.
+
+### Use a private Iroh relay
+
+Set the same trusted relay pool on both daemons and restart them. For example,
+
+```sh
+export YA_NET_IROH_RELAY_URLS=https://relay.example.org,https://backup.example.org:8443
+```
+
+This disables SRV discovery and public fallback for Iroh. Use valid HTTPS
+certificates and root URLs. An invalid list disables Iroh. Unset the variable
+to restore discovery.
 
 ### Inspect connection budgets
 
@@ -125,7 +138,9 @@ the connections appear in the authenticated session counts.
 A requestor that needs a larger pool can set these variables before starting
 the daemon. Check available memory and relay capacity under a representative
 load. See the [connection budgets](iroh-transport.md#connection-budgets)
-for all settings and the rotation policy.
+for all settings and the rotation policy. A session with no calls for
+120 seconds starts draining on the next sweep. Set
+`YA_NET_IROH_POOL_MAX_IDLE_SECS` to change this interval.
 
 ```sh
 export YA_NET_IROH_OUTBOUND_MAX_CONNECTIONS=8192
@@ -155,7 +170,9 @@ node still fails the ordinary lookup.
 
 ### `net routes [<node-id>]`
 
-The daemon retains up to 512 local decisions. It groups them by local and
+The daemon retains up to 512 local decisions. It samples UDP pushes at
+most once per second per identity pair and direction. Their recorded path
+is `unknown`. Check `currentPath` for the current ya-relay path. It groups them by local and
 remote acting ID, channel, direction and whether the local operation was a
 diagnostic. A forced probe has a separate row from application traffic.
 The JSON field `decidedAt` records when the daemon selected the route.
@@ -194,8 +211,8 @@ cannot use Iroh.
 - **Ping** sends one Reliable `GsbRemotePing` through the same router as
   normal calls. Auto mode also sends an independent UDP probe. Each
   probe has ten seconds, including setup. A timeout has no latency value.
-  An automatic probe can spend part of its setup time on Iroh discovery
-  before reusing a ya-relay session.
+  Automatic routing allows up to two seconds for Iroh setup before
+  switching to ya-relay. A forced Iroh probe allows five seconds for setup.
 - **Without a node ID**, ping takes a snapshot of connected peer identities
   and runs up to eight probes concurrently. A forced transport limits this
   list to peers on that transport.

@@ -37,6 +37,35 @@ impl RelayPool {
         }
     }
 
+    // An explicit operator allowlist replaces DNS and the public fallback.
+    // Reject the whole list if any entry is invalid.
+    fn custom(raw: &str) -> Option<Self> {
+        let map: RelayMap = raw
+            .split(',')
+            .map(|value| {
+                let value = value.trim();
+                let authority = value.strip_prefix("https://")?.trim_end_matches('/');
+                let url: RelayUrl = value.parse().ok()?;
+                if authority.is_empty()
+                    || authority.contains(['/', '@', '?', '#', '\\'])
+                    || authority.chars().any(char::is_whitespace)
+                    || url.host().is_none()
+                    || url.port() == Some(0)
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return None;
+                }
+                Some(RelayConfig::new(url, None))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            source: IrohRelaySource::Custom,
+            map,
+        })
+    }
+
     fn from_targets(targets: Vec<(String, u16)>) -> Self {
         let map: RelayMap = targets
             .into_iter()
@@ -124,6 +153,13 @@ impl RelayDiscovery {
             return Self(watch::channel(RelayPool::empty(IrohRelaySource::Disabled)).1);
         }
 
+        if let Some(raw) = std::env::var_os("YA_NET_IROH_RELAY_URLS") {
+            let pool = raw.to_str().and_then(RelayPool::custom).unwrap_or_else(|| {
+                log::warn!("Invalid YA_NET_IROH_RELAY_URLS, disabling Iroh");
+                RelayPool::empty(IrohRelaySource::Disabled)
+            });
+            return Self(watch::channel(pool).1);
+        }
         let (tx, rx) = watch::channel(RelayPool::empty(IrohRelaySource::Pending));
         tokio::task::spawn_local(async move {
             loop {
@@ -141,6 +177,10 @@ impl RelayDiscovery {
             }
         });
         Self(rx)
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.0.borrow().source != IrohRelaySource::Disabled
     }
 
     pub(super) fn status(&self) -> IrohRelayStatusResponse {
@@ -215,6 +255,26 @@ mod tests {
         })
         .await
         .expect("relay-only QUIC round trip timed out");
+    }
+
+    #[test]
+    fn custom_relays_are_an_exclusive_https_allowlist() {
+        let pool =
+            RelayPool::custom("https://relay.example:8443, https://relay.example:8443/").unwrap();
+        assert_eq!(pool.source, IrohRelaySource::Custom);
+        assert_eq!(pool.status().relay_urls, ["https://relay.example:8443/"]);
+        for entry in [
+            "",
+            "http://host",
+            "https://host:0",
+            "https://a@host",
+            "https://host/path",
+            "https://host/?key",
+            "https://host/#x",
+            "https://host/../",
+        ] {
+            assert!(RelayPool::custom(&format!("https://valid.example,{entry}")).is_none());
+        }
     }
 
     #[test]

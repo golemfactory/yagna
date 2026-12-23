@@ -34,6 +34,7 @@ pub(super) struct Settings {
     pub per_peer: usize,
     pub sweep: Duration,
     pub min_idle: Duration,
+    pub max_idle: Duration,
     pub lifetime: Duration,
 }
 
@@ -70,13 +71,14 @@ impl Settings {
                 ),
             }
         };
-        let inbound = direction("INBOUND", 64, 8);
+        let inbound = direction("INBOUND", 256, 32);
         Self {
             inbound,
             outbound: direction("OUTBOUND", 4096, 32),
             per_peer: number("INBOUND_PER_PEER", 4.min(inbound.max), 1, inbound.max),
             sweep: Duration::from_secs(number("POOL_SWEEP_SECS", 5, 1, 300) as u64),
             min_idle: Duration::from_secs(number("POOL_MIN_IDLE_SECS", 10, 0, 3600) as u64),
+            max_idle: Duration::from_secs(number("POOL_MAX_IDLE_SECS", 120, 1, 86400) as u64),
             lifetime: Duration::from_secs(number("SESSION_LIFETIME_SECS", 1800, 1, 86400) as u64),
         }
     }
@@ -292,7 +294,11 @@ impl Pool {
         let mut closed = Vec::new();
         for (&id, entry) in &self.entries {
             let s = &entry.session;
-            if now.duration_since(s.created) >= settings.lifetime || !s.auth.valid() {
+            let idle_for = now.saturating_duration_since(s.idle_since.get());
+            if now.duration_since(s.created) >= settings.lifetime
+                || !s.auth.valid()
+                || (s.active() == 0 && idle_for >= settings.max_idle)
+            {
                 s.drain();
             }
             if s.draining.get() {
@@ -306,8 +312,7 @@ impl Pool {
             } else {
                 &mut inbound
             };
-            let idle =
-                s.active() == 0 && now.duration_since(s.idle_since.get()) >= settings.min_idle;
+            let idle = s.active() == 0 && idle_for >= settings.min_idle;
             side.observe(id, idle.then(|| s.idle_since.get()));
         }
         // At saturation, even regular small pings must not pin every slot.
@@ -377,13 +382,17 @@ mod tests {
         let cfg = Settings::read(|_| None);
         let incoming = Budget::new(cfg.inbound);
         let outgoing = Budget::new(cfg.outbound);
-        assert_eq!(cfg.inbound.high, 48);
+        assert_eq!(cfg.inbound.max, 256);
+        assert_eq!(cfg.inbound.high, 192);
+        assert_eq!(cfg.max_idle, Duration::from_secs(120));
         assert_eq!(cfg.outbound.high, 3072);
-        let incoming_slots: Vec<_> = (0..64).map(|_| incoming.reserve().unwrap()).collect();
+        let incoming_slots: Vec<_> = (0..cfg.inbound.max)
+            .map(|_| incoming.reserve().unwrap())
+            .collect();
         assert_eq!(incoming.reserve().unwrap_err(), "connection-limit");
-        let jobs = incoming.handshakes.try_acquire_many(8).unwrap();
+        let jobs = incoming.handshakes.try_acquire_many(32).unwrap();
         assert!(incoming.handshakes.try_acquire().is_err());
-        assert_eq!(incoming.status().handshakes, 8);
+        assert_eq!(incoming.status().handshakes, 32);
         assert_eq!(outgoing.status().handshakes, 0);
         let _dial = outgoing.handshakes.try_acquire().unwrap();
         let mut outgoing_slots: Vec<_> = (0..4096).map(|_| outgoing.reserve().unwrap()).collect();
@@ -423,6 +432,7 @@ mod tests {
             "YA_NET_IROH_OUTBOUND_MAX_HANDSHAKES" => Some("128".into()),
             "YA_NET_IROH_POOL_SWEEP_SECS" => Some("0".into()),
             "YA_NET_IROH_POOL_MIN_IDLE_SECS" => Some("20".into()),
+            "YA_NET_IROH_POOL_MAX_IDLE_SECS" => Some("90".into()),
             "YA_NET_IROH_SESSION_LIFETIME_SECS" => Some("invalid".into()),
             _ => None,
         });
@@ -435,6 +445,7 @@ mod tests {
         assert_eq!(cfg.outbound.handshakes, 128);
         assert_eq!(cfg.sweep, Duration::from_secs(5));
         assert_eq!(cfg.min_idle, Duration::from_secs(20));
+        assert_eq!(cfg.max_idle, Duration::from_secs(90));
         assert_eq!(cfg.lifetime, Duration::from_secs(1800));
     }
 

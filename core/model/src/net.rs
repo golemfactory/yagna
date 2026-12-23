@@ -188,6 +188,7 @@ pub mod local {
         Pending,
         GolemDns,
         Public,
+        Custom,
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]

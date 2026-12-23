@@ -40,8 +40,6 @@ pub(super) fn update(
     entries
 }
 
-const MAX_LOOKUPS: usize = 256;
-
 // A remote ticket may never introduce a relay or IP path to the endpoint.
 pub(super) fn approved(addr: &EndpointAddr, map: &RelayMap) -> Option<EndpointAddr> {
     let url = addr.relay_urls().find(|url| map.get(url).is_some())?;
@@ -151,13 +149,21 @@ struct Entry {
     failures: u32,
 }
 
-#[derive(Default)]
 pub(super) struct Cache {
+    pub limit: usize,
     entries: RefCell<HashMap<NodeId, Rc<Mutex<Entry>>>>,
     pub history: History,
 }
 
 impl Cache {
+    pub fn new(outbound: usize) -> Self {
+        Self {
+            limit: outbound.max(1024),
+            entries: Default::default(),
+            history: Default::default(),
+        }
+    }
+
     pub fn clear(&self) {
         self.entries.borrow_mut().clear();
     }
@@ -169,7 +175,7 @@ impl Cache {
     pub async fn lookup(&self, client: &Client, relays: &RelayDiscovery, peer: NodeId) -> Hint {
         let slot = {
             let mut entries = self.entries.borrow_mut();
-            if entries.len() >= MAX_LOOKUPS && !entries.contains_key(&peer) {
+            if entries.len() >= self.limit && !entries.contains_key(&peer) {
                 let key = entries
                     .iter()
                     .filter(|(_, slot)| Rc::strong_count(slot) == 1)

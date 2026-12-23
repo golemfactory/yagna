@@ -18,7 +18,7 @@ use futures::stream::LocalBoxStream;
 use futures::{FutureExt, SinkExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use metrics::counter;
 use tokio::sync::RwLock;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use url::Url;
 
 use ya_core_model::identity::event::IdentityEvent;
@@ -52,8 +52,14 @@ use crate::{broadcast, NetType};
 use super::transport::{channel_name, Active, Frame, RouteBook, Router};
 use ya_core_model::net::local::TransportChoice;
 
-pub(super) type BusSender = mpsc::Sender<ResponseChunk>;
-type BusReceiver = mpsc::Receiver<ResponseChunk>;
+pub(super) type BusSender = tokio::sync::mpsc::Sender<ResponseChunk>;
+type BusReceiver = ReceiverStream<ResponseChunk>;
+
+pub(super) fn bus_channel() -> (BusSender, BusReceiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    (sender, ReceiverStream::new(receiver))
+}
+
 type NetSender = mpsc::Sender<Payload>;
 type NetSinkKind = ForwardSender;
 type NetSinkKey = (NodeId, TransportType);
@@ -159,7 +165,7 @@ pub async fn start_network(
     let state = State::new(ids, services);
 
     #[cfg(feature = "iroh")]
-    let iroh = Config::iroh_enabled().then(|| {
+    let iroh = relays.enabled().then(|| {
         super::iroh::Runtime::new(
             client.clone(),
             _server,
@@ -426,7 +432,7 @@ fn bind_local_bus<F>(
             None
         } else {
             let rx = if is_local_dest {
-                let (tx, rx) = mpsc::channel(1);
+                let (tx, rx) = bus_channel();
                 forward_bus_to_local(caller_id, address.as_str(), msg, &state_, tx);
                 rx
             } else {
@@ -498,7 +504,7 @@ fn bind_local_bus<F>(
             futures::stream::empty().left_stream()
         } else {
             let rx = if is_local_dest {
-                let (tx, rx) = mpsc::channel(1);
+                let (tx, rx) = bus_channel();
                 forward_bus_to_local(caller_id, addr, msg, &state, tx);
                 rx
             } else {
@@ -597,9 +603,12 @@ fn forward_bus_to_local(caller: NodeId, addr: &str, data: &[u8], state: &State, 
 
     let send = local_bus::call_stream(&address, &caller, data);
     tokio::task::spawn_local(async move {
-        let _ = send
-            .forward(tx.sink_map_err(|e| Error::GsbFailure(e.to_string())))
-            .await;
+        futures::pin_mut!(send);
+        while let Some(Ok(chunk)) = send.next().await {
+            if tx.send(chunk).await.is_err() {
+                break;
+            }
+        }
     });
 }
 
@@ -638,7 +647,7 @@ fn forward_bus_to_net(
         ya_packet_trace::try_extract_from_ip_frame(msg)
     });
 
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = bus_channel();
     let msg = match codec::encode_request(
         caller_id,
         address.clone(),
@@ -1114,7 +1123,7 @@ async fn handle_reply(
         reply.data.len(),
     );
 
-    let mut request = match {
+    let request = match {
         let inner = state.inner.borrow();
         inner.requests.get(&reply.request_id).cloned()
     } {
@@ -1399,7 +1408,12 @@ impl State {
         if !self.is_local(local) {
             return None;
         }
-        let path = if client.is_p2p(remote).await {
+        let path = if channel == TransportType::Unreliable {
+            if !self.book.sample_udp((local, caller), true) {
+                return None;
+            }
+            "unknown"
+        } else if client.is_p2p(remote).await {
             "direct"
         } else {
             "relay"
@@ -1548,7 +1562,7 @@ fn handler_reply_err(
     request_id: impl ToString,
     error: impl ToString,
     code: impl Into<i32>,
-    mut tx: BusSender,
+    tx: BusSender,
 ) {
     let err = codec::encode_error(request_id, error, code.into()).unwrap();
     tokio::task::spawn_local(async move {
