@@ -1,8 +1,9 @@
 //! Golem keys authorize a single Iroh endpoint. TLS proves possession of its secret.
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ::iroh::EndpointId;
 use anyhow::{ensure, Result};
@@ -110,7 +111,6 @@ impl Local {
     ) -> Result<Self> {
         let default = crypto.default_id().await?;
         ensure!(ids.contains(&default), "default locked");
-        ensure!(ids.len() <= MAX_PARTY, "too many identities");
         let stamp = Stamp {
             default,
             endpoint,
@@ -118,6 +118,8 @@ impl Local {
         };
         let mut ids = ids.to_vec();
         ids.sort_unstable_by_key(|id| (*id != default, id.into_array()));
+        ids.dedup();
+        ensure!(ids.len() <= MAX_PARTY, "too many identities");
         let mut signatures = HashMap::new();
         for &id in &ids {
             let sig = crypto.get(id).await?.sign(&stamp.digest(id)).await?;
@@ -145,6 +147,18 @@ impl Local {
         bytes
     }
 
+    pub fn target_proof(&self, target: NodeId) -> Result<Vec<u8>> {
+        ensure!(target != self.party.stamp.default, "expected alias");
+        let signature = self
+            .signatures
+            .get(&target)
+            .ok_or_else(|| anyhow::anyhow!("unknown alias"))?;
+        let mut out = self.publication();
+        out.extend_from_slice(&target.into_array());
+        out.extend_from_slice(signature);
+        Ok(out)
+    }
+
     // Repeat the default proof so that each batch is independently verifiable.
     pub fn proofs(&self, known: &[NodeId]) -> Vec<u8> {
         let mut out = self.publication();
@@ -162,10 +176,41 @@ impl Local {
     }
 }
 
+struct Binding {
+    stamp: Stamp,
+    touched: Instant,
+    pins: usize,
+}
+
 #[derive(Default)]
 struct Records {
-    latest: HashMap<NodeId, Stamp>,
+    latest: HashMap<NodeId, Binding>,
     endpoints: HashMap<EndpointId, Party>,
+    inactive: BTreeSet<(Instant, [u8; 20])>,
+}
+
+impl Records {
+    fn stamp(&self, id: NodeId) -> Option<Stamp> {
+        self.latest.get(&id).map(|b| b.stamp)
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        if let Some(binding) = self.latest.remove(&id) {
+            self.inactive.remove(&(binding.touched, id.into_array()));
+            if binding.stamp.default == id {
+                self.endpoints.remove(&binding.stamp.endpoint);
+            }
+        }
+    }
+
+    // Only inactive bindings count against the history limit. Active ones
+    // are bounded separately by the session and identity limits.
+    fn trim(&mut self, limit: usize) {
+        while self.inactive.len() > limit {
+            let (_, id) = *self.inactive.first().unwrap();
+            self.remove(NodeId::from(id));
+        }
+    }
 }
 
 /// Independent of the short-lived address cache. A disconnect cannot undo a rotation.
@@ -176,8 +221,8 @@ impl History {
     pub fn known(&self, stamp: Stamp, id: NodeId, at: u64) -> bool {
         let entries = self.0.borrow();
         stamp.valid(at)
-            && entries.latest.get(&stamp.default) == Some(&stamp)
-            && entries.latest.get(&id) == Some(&stamp)
+            && entries.stamp(stamp.default) == Some(stamp)
+            && entries.stamp(id) == Some(stamp)
     }
 
     pub fn current(&self, endpoint: EndpointId, at: u64) -> Option<Party> {
@@ -192,15 +237,12 @@ impl History {
         let stamp = party.stamp;
         ensure!(stamp.valid(at), "invalid delegation time");
         let mut records = self.0.borrow_mut();
-        let mut extra = 0;
-        for id in &party.ids {
-            if let Some(old) = records.latest.get(id) {
+        for &id in &party.ids {
+            if let Some(old) = records.stamp(id) {
                 ensure!(
-                    stamp == *old || stamp.issued > old.issued,
+                    stamp == old || stamp.issued > old.issued,
                     "stale or conflicting delegation"
                 );
-            } else {
-                extra += 1;
             }
         }
         if let Some(old) = records.endpoints.get(&stamp.endpoint) {
@@ -210,37 +252,83 @@ impl History {
             );
             if old.stamp == stamp {
                 for &id in &old.ids {
-                    if records.latest.get(&id) == Some(&stamp) && !party.ids.contains(&id) {
+                    if records.stamp(id) == Some(stamp) && !party.ids.contains(&id) {
                         party.ids.push(id);
                     }
                 }
             }
         }
         ensure!(party.ids.len() <= MAX_PARTY, "too many identities");
-        ensure!(
-            records.latest.len() + extra <= MAX_IDS,
-            "delegation cache full"
-        );
-        if let Some(old) = records.latest.get(&stamp.default).copied() {
-            if old.default == stamp.default && old.endpoint != stamp.endpoint {
-                records.endpoints.remove(&old.endpoint);
+        let touched = Instant::now();
+        for &id in &party.ids {
+            let mut pins = 0;
+            if let Some(old) = records.latest.remove(&id) {
+                records.inactive.remove(&(old.touched, id.into_array()));
+                if old.stamp.default == id && old.stamp.endpoint != stamp.endpoint {
+                    records.endpoints.remove(&old.stamp.endpoint);
+                }
+                pins = old.pins;
+            }
+            records.latest.insert(
+                id,
+                Binding {
+                    stamp,
+                    touched,
+                    pins,
+                },
+            );
+            if pins == 0 {
+                records.inactive.insert((touched, id.into_array()));
             }
         }
-        for &id in &party.ids {
-            records.latest.insert(id, stamp);
-        }
+        records.trim(MAX_IDS);
         records.endpoints.insert(stamp.endpoint, party.clone());
         Ok(party)
     }
 
+    pub fn pin(&self, party: &Party) -> Result<()> {
+        let mut records = self.0.borrow_mut();
+        ensure!(
+            party
+                .ids
+                .iter()
+                .all(|id| records.stamp(*id) == Some(party.stamp)),
+            "delegation changed"
+        );
+        for &id in &party.ids {
+            let entry = records.latest.get_mut(&id).unwrap();
+            entry.pins += 1;
+            let touched = entry.touched;
+            records.inactive.remove(&(touched, id.into_array()));
+        }
+        Ok(())
+    }
+
+    pub fn unpin(&self, party: &Party) {
+        let mut records = self.0.borrow_mut();
+        let touched = Instant::now();
+        for &id in &party.ids {
+            let entry = records.latest.get_mut(&id).unwrap();
+            entry.pins -= 1;
+            if entry.pins == 0 {
+                entry.touched = touched;
+                records.inactive.insert((touched, id.into_array()));
+            }
+        }
+        records.trim(MAX_IDS);
+    }
+
     pub fn expire(&self, at: u64) {
         let mut records = self.0.borrow_mut();
-        records
+        let stale: Vec<_> = records
             .latest
-            .retain(|_, s| at.saturating_sub(s.issued) < 2 * DAY);
-        records
-            .endpoints
-            .retain(|_, p| at.saturating_sub(p.stamp.issued) < 2 * DAY);
+            .iter()
+            .filter(|(_, b)| b.pins == 0 && at.saturating_sub(b.stamp.issued) >= 2 * DAY)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            records.remove(id);
+        }
     }
 }
 
@@ -261,7 +349,7 @@ mod tests {
         provider.add(key);
         let default = provider.default_node_id();
         let at = 3 * DAY;
-        let local = Local::issue(&provider, endpoint(1), &[alias, default], at)
+        let local = Local::issue(&provider, endpoint(1), &[alias, default, alias], at)
             .await
             .unwrap();
         drop(provider);
@@ -297,6 +385,36 @@ mod tests {
         let mut duplicated = proofs.clone();
         duplicated.extend_from_slice(&proofs[8 + ENTRY..]);
         assert!(Party::verify(endpoint(1), &duplicated, at).is_err());
+    }
+
+    #[test]
+    fn history_pressure_preserves_pinned_sessions_and_accepts_new_peers() {
+        let cache = History::default();
+        let make = |n| {
+            let default = NodeId::from([n; 20]);
+            Party {
+                stamp: Stamp {
+                    default,
+                    endpoint: endpoint(n),
+                    issued: DAY,
+                },
+                ids: vec![default],
+            }
+        };
+        let live = cache.remember(make(1), DAY).unwrap();
+        cache.pin(&live).unwrap();
+        for n in 2..12 {
+            cache.remember(make(n), DAY).unwrap();
+            cache.0.borrow_mut().trim(2);
+        }
+        assert_eq!(cache.0.borrow().latest.len(), 3);
+        assert!(cache.current(endpoint(2), DAY).is_none());
+        assert!(cache.current(endpoint(11), DAY).is_some());
+        assert!(cache.current(endpoint(1), DAY).is_some());
+        cache.unpin(&live);
+        cache.expire(3 * DAY);
+        assert!(cache.0.borrow().inactive.is_empty());
+        assert!(cache.0.borrow().endpoints.is_empty());
     }
 
     #[test]

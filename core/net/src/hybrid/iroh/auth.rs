@@ -8,17 +8,25 @@ use ya_core_model::NodeId;
 
 use super::delegation::{now, History, Local, Party, Stamp, MAX_PARTY, MAX_PROOFS};
 
-pub(super) const ALPN: &[u8] = b"golem/gsb/2";
+pub(super) const ALPN: &[u8] = b"golem/gsb/1";
 const HELLO: u8 = 1;
 const AUTHORIZE: u8 = 2;
 const DELEGATIONS: u8 = 3;
 const READY: u8 = 4;
+const TARGET: u8 = 5;
+const TARGET_PROOF: u8 = 6;
 const MAX_READY: usize = 10 + MAX_PARTY * 20 + MAX_PROOFS;
 
 pub(super) struct Authenticated {
     pub local: Party,
     pub remote: Party,
     history: History,
+}
+
+impl Drop for Authenticated {
+    fn drop(&mut self) {
+        self.history.unpin(&self.remote);
+    }
 }
 
 impl Authenticated {
@@ -55,7 +63,8 @@ async fn receive(stream: &mut RecvStream) -> Result<Option<(u8, Vec<u8>)>> {
     let size = u16::from_be_bytes([header[1], header[2]]) as usize;
     let valid = match header[0] {
         HELLO | AUTHORIZE => size == 0,
-        DELEGATIONS => (1..=MAX_PROOFS).contains(&size),
+        TARGET => size == 20,
+        TARGET_PROOF | DELEGATIONS => (1..=MAX_PROOFS).contains(&size),
         READY => (1..=MAX_READY).contains(&size),
         _ => false,
     };
@@ -124,6 +133,31 @@ fn check_ready(
     Ok((remote, known))
 }
 
+// A relay lookup proves a shared relay session. Only this proof delegates
+// the requested alias itself to the authenticated Iroh endpoint.
+async fn prove_target(
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    history: &History,
+    published: Stamp,
+    target: NodeId,
+) -> Result<Stamp> {
+    if history.known(published, target, now()) {
+        return Ok(published);
+    }
+    send(tx, TARGET, &target.into_array()).await?;
+    let (kind, bytes) = receive(rx).await?.context("missing target proof")?;
+    ensure!(kind == TARGET_PROOF, "expected target proof");
+    let proof = Party::verify(published.endpoint, &bytes, now())?;
+    ensure!(
+        proof.stamp.default == published.default
+            && proof.stamp.issued >= published.issued
+            && proof.ids.as_slice() == [published.default, target],
+        "unexpected target proof"
+    );
+    Ok(history.remember(proof, now())?.stamp)
+}
+
 pub(super) async fn authenticate(
     connection: &Connection,
     local: &Local,
@@ -149,17 +183,22 @@ pub(super) async fn authenticate(
         let (mut tx, mut rx) = connection.open_bi().await?;
         send(&mut tx, HELLO, &[]).await?;
         let (kind, bytes) = receive(&mut rx).await?.context("missing response")?;
-        let (mut remote, known) = match kind {
-            AUTHORIZE => (None, Vec::new()),
+        let (mut remote, known, verified) = match kind {
+            AUTHORIZE => (
+                None,
+                Vec::new(),
+                prove_target(&mut tx, &mut rx, history, published, target).await?,
+            ),
             READY => {
                 let (party, ids) = check_ready(&bytes, local, published, target)?;
-                (Some(party), ids)
+                let stamp = history.remember(party.clone(), now())?.stamp;
+                (Some(party), ids, stamp)
             }
             _ => anyhow::bail!("unexpected hello response"),
         };
         if known.len() != local.party.ids.len() {
             ensure!(
-                live() && history.known(published, published.default, now()),
+                live() && history.known(verified, target, now()),
                 "changed identity"
             );
             send(&mut tx, DELEGATIONS, &local.proofs(&known)).await?;
@@ -190,7 +229,13 @@ pub(super) async fn authenticate(
             party
         } else {
             send(&mut tx, AUTHORIZE, &[]).await?;
-            let (kind, bytes) = receive(&mut rx).await?.context("missing delegations")?;
+            let (mut kind, mut bytes) = receive(&mut rx).await?.context("missing delegations")?;
+            if kind == TARGET {
+                ensure!(live(), "identity changed");
+                let target = NodeId::from(bytes.as_slice());
+                send(&mut tx, TARGET_PROOF, &local.target_proof(target)?).await?;
+                (kind, bytes) = receive(&mut rx).await?.context("missing delegations")?;
+            }
             ensure!(kind == DELEGATIONS, "expected delegations");
             Party::verify(peer, &bytes, now())?
         };
@@ -218,6 +263,7 @@ pub(super) async fn authenticate(
         let _ = tx.finish();
         remote
     };
+    history.pin(&remote)?;
     let auth = Authenticated {
         local: local.party.clone(),
         remote,

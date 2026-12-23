@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures::{channel::mpsc, StreamExt};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use ya_core_model::{
     net::{
@@ -393,8 +393,10 @@ impl Router {
         });
         let router = self.clone();
         async move {
-            let (gate, _budget, frame) = admitted?;
-            router.send(gate, key, choice, diagnostic, frame).await
+            let (gate, budget, frame) = admitted?;
+            router
+                .send(gate, key, choice, diagnostic, frame, budget)
+                .await
         }
     }
 
@@ -405,6 +407,7 @@ impl Router {
         choice: Choice,
         diagnostic: bool,
         frame: Option<Frame>,
+        _budget: OwnedSemaphorePermit,
     ) -> Result<Route> {
         let turn = gate.fifo.lock().await;
         ensure!(!gate.cancelled.get(), "peer disconnected");
@@ -471,7 +474,8 @@ impl Router {
                         }
                     };
                     let result = tokio::select! {
-                        result=stream.submit(&frame.bytes,&frame.id,frame.reply)=>result,
+                        biased;
+                        result=stream.submit(frame.bytes,Some(_budget),&frame.id,frame.reply)=>result,
                         _=cancelled=>return,
                     };
                     if result.is_err() {

@@ -9,7 +9,7 @@ default = []
 service = []
 # Temporary to make goth integration tests work
 central-net = []
-iroh = ["dep:iroh", "dep:iroh-tickets", "dep:sha2"]
+iroh = ["dep:iroh", "dep:iroh-tickets", "dep:sha2", "dep:ya-relay-core"]
 encryption = ["ya-relay-client/encryption"]
 encryption-strict = ["encryption", "ya-relay-client/encryption-strict"]
 packet-trace-enable = [
@@ -21,6 +21,7 @@ ya-client-model.workspace = true
 ya-core-model = { workspace = true, features = ["net", "identity"] }
 
 ya-relay-client = { workspace = true }
+ya-relay-core = { workspace = true, optional = true }
 
 ya-sb-proto = { workspace = true }
 ya-sb-util = { workspace = true }

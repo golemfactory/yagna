@@ -32,6 +32,32 @@ use super::{
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct Pending {
+    active: HashSet<EndpointId>,
+    cooldown: HashMap<EndpointId, Instant>,
+}
+
+impl Pending {
+    fn start(&mut self, peer: EndpointId, now: Instant) -> bool {
+        self.cooldown.retain(|_, until| *until > now);
+        !self.cooldown.contains_key(&peer) && self.active.insert(peer)
+    }
+
+    fn finish(&mut self, peer: EndpointId, failed: bool, limit: usize) {
+        self.active.remove(&peer);
+        if !failed {
+            return;
+        }
+        if self.cooldown.len() >= limit {
+            if let Some((&oldest, _)) = self.cooldown.iter().min_by_key(|(_, until)| **until) {
+                self.cooldown.remove(&oldest);
+            }
+        }
+        self.cooldown.insert(peer, Instant::now() + HANDSHAKE);
+    }
+}
+
 struct DialFailure {
     retry: Instant,
     attempts: u32,
@@ -62,7 +88,7 @@ struct Inner {
     sessions: RefCell<Pool>,
     failed: RefCell<HashMap<NodeId, DialFailure>>,
     disconnected: RefCell<HashMap<NodeId, Instant>>,
-    pending: RefCell<HashMap<EndpointId, Instant>>,
+    pending: RefCell<Pending>,
     dialing: RefCell<HashMap<EndpointId, Rc<Mutex<()>>>>,
     settings: Settings,
     inbound: Budget,
@@ -146,7 +172,8 @@ impl Runtime {
         inner.lookup.clear();
         inner.local.take();
         inner.failed.borrow_mut().clear();
-        inner.pending.borrow_mut().clear();
+        inner.pending.take();
+        inner.retry.set(None);
         inner.dialing.borrow_mut().clear();
         inner.ack.take();
         inner.sessions.borrow_mut().close_all();
@@ -225,13 +252,31 @@ impl Runtime {
     }
 
     pub fn sessions(&self) -> Vec<IrohSession> {
-        self.0
+        let mut rows: Vec<_> = self
+            .0
             .sessions
             .borrow()
             .iter()
             .filter(|s| s.conn.close_reason().is_none())
             .map(|s| s.snapshot())
-            .collect()
+            .collect();
+        rows.sort_by(|a, b| {
+            (
+                a.node_id.into_array(),
+                &a.endpoint_id,
+                &a.direction,
+                a.draining,
+                a.age_ms,
+            )
+                .cmp(&(
+                    b.node_id.into_array(),
+                    &b.endpoint_id,
+                    &b.direction,
+                    b.draining,
+                    b.age_ms,
+                ))
+        });
+        rows
     }
 
     pub async fn find(&self, peer: NodeId) -> PeerTicket {
@@ -300,7 +345,7 @@ impl Runtime {
                 }
                 let config = QuicTransportConfig::builder()
                     .max_concurrent_bidi_streams(1u32.into())
-                    .max_concurrent_uni_streams(0u32.into())
+                    .max_concurrent_uni_streams(1u32.into())
                     .datagram_receive_buffer_size(None)
                     .datagram_send_buffer_size(0)
                     .stream_receive_window((512u32 * 1024).into())
@@ -318,11 +363,13 @@ impl Runtime {
                     self.degraded("bind");
                     return;
                 };
+                // The supervisor owns cleanup even if issuing credentials fails
+                // or an identity event cancels the issue future.
+                inner.endpoint.replace(Some(ep.clone()));
                 if self.issue(ep.id()).await.is_err() {
                     self.degraded("delegation");
                     return;
                 }
-                inner.endpoint.replace(Some(ep.clone()));
                 {
                     let mut status = inner.status.borrow_mut();
                     status.endpoint_id = Some(ep.id().to_string());
@@ -362,6 +409,7 @@ impl Runtime {
 
     async fn withdraw(&self) {
         self.0.ack.take();
+        self.0.retry.set(None);
         let current = self.0.client.local_alternative_addresses();
         let size = current.len();
         let retained = tickets::update(current, None);
@@ -561,16 +609,12 @@ impl Runtime {
                 incoming.ignore();
                 continue;
             };
-            let mut pending = self.0.pending.borrow_mut();
-            pending.retain(|_, time| time.elapsed() < HANDSHAKE);
-            if pending.len() >= self.0.settings.inbound.pending_limit()
-                || pending.contains_key(&endpoint_id)
-            {
+            let start = Instant::now();
+            if !self.0.pending.borrow_mut().start(endpoint_id, start) {
+                metrics::counter!("net.iroh.inbound_cooldown", 1);
                 incoming.ignore();
                 continue;
             }
-            let start = Instant::now();
-            pending.insert(endpoint_id, start);
             let this = self.clone();
             let generation = self.0.generation.get();
             let id = ep.id();
@@ -581,13 +625,15 @@ impl Runtime {
                     this.establish(conn, id, generation, start, None, slot)
                         .await
                 };
-                if matches!(timeout(HANDSHAKE, accept).await, Ok(Ok(_))) {
-                    // A successful handshake needs no rejection cooldown.
-                    let mut pending = this.0.pending.borrow_mut();
-                    if pending.get(&endpoint_id) == Some(&start) {
-                        pending.remove(&endpoint_id);
-                    }
-                } else {
+                let failed = !matches!(timeout(HANDSHAKE, accept).await, Ok(Ok(_)));
+                if generation == this.0.generation.get() {
+                    this.0.pending.borrow_mut().finish(
+                        endpoint_id,
+                        failed,
+                        this.0.settings.inbound.pending_limit(),
+                    );
+                }
+                if failed {
                     metrics::counter!("net.iroh.inbound_rejected", 1);
                 }
             });
@@ -639,29 +685,13 @@ impl Runtime {
                 .all(|id| !self.disconnected(*id, start)),
             "disconnected"
         );
-        let key = (verified.local.stamp.default, verified.remote.stamp.default);
-        let initiated = outgoing.is_some();
-        let new = Session::new(conn, verified, initiated);
-        if let Some(old) = self.session(key) {
-            let prefer_new = old.initiated != initiated && initiated == (id < new.conn.remote_id());
-            let covers = new
-                .auth
-                .remote
-                .ids
-                .iter()
-                .all(|peer| old.auth.allows(key.0, *peer));
-            if !prefer_new && covers {
-                new.conn.close(0u32.into(), b"duplicate");
-                return Ok(old);
-            }
-            old.draining.set(true);
-        }
-        self.0
+        let session = Session::new(conn, verified, outgoing.is_some());
+        let selected = self
+            .0
             .sessions
             .borrow_mut()
-            .insert(new.clone(), slot, lease);
+            .install(session.clone(), slot, lease);
         let this = self.clone();
-        let session = new.clone();
         tokio::task::spawn_local(async move {
             rpc::serve(
                 session.clone(),
@@ -677,7 +707,7 @@ impl Runtime {
                 .remove(session.conn.stable_id());
         });
         metrics::counter!("net.iroh.authenticated", 1);
-        Ok(new)
+        Ok(selected)
     }
 
     fn session(&self, key: Pair) -> Option<Rc<Session>> {
@@ -744,6 +774,11 @@ impl Runtime {
         key: Pair,
         open: bool,
     ) -> Result<(&'static str, bool, Option<rpc::RpcStream>), &'static str> {
+        let generation = self.0.generation.get();
+        if !self.allowed(generation, key.0) || self.0.local.borrow().is_none() {
+            return Err("local-identity-unavailable");
+        }
+        let deadline = tokio::time::Instant::now() + HANDSHAKE;
         let (session, reused) = if let Some(s) = self.session(key) {
             (s, true)
         } else {
@@ -759,7 +794,6 @@ impl Runtime {
             }
             // Waiting for our own capacity is not a remote failure. Keep the
             // queue and actual dial within a single deadline.
-            let deadline = tokio::time::Instant::now() + HANDSHAKE;
             let _handshake =
                 tokio::time::timeout_at(deadline, self.0.outbound.handshakes.acquire())
                     .await
@@ -780,10 +814,17 @@ impl Runtime {
                     (s, false)
                 }
                 Err(reason) => {
-                    if !matches!(
-                        reason,
-                        "ticket-absent" | "connection-limit" | "handshake-limit"
-                    ) {
+                    if self.allowed(generation, key.0)
+                        && self.0.local.borrow().is_some()
+                        && !matches!(
+                            reason,
+                            "ticket-absent"
+                                | "connection-limit"
+                                | "handshake-limit"
+                                | "invalid-target"
+                                | "local-identity-unavailable"
+                        )
+                    {
                         self.0.lookup.forget(key.1);
                         let mut failed = self.0.failed.borrow_mut();
                         failed.retain(|_, f| f.retry.elapsed() < Duration::from_secs(60));
@@ -808,22 +849,37 @@ impl Runtime {
         };
         session.idle_since.set(Instant::now());
         let stream = if open {
-            let permit = self
-                .0
-                .writes
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| "stream-limit")?;
+            let open = session.open(key, self.0.writes.clone());
             Some(
-                session
-                    .open(key, permit)
+                tokio::time::timeout_at(deadline, open)
                     .await
+                    .map_err(|_| "stream-timeout")?
                     .map_err(|_| "stream-closed")?,
             )
         } else {
             None
         };
         Ok((session.path(), reused, stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_endpoints_cannot_exclude_new_callers_or_evict_live_handshakes() {
+        let mut pending = Pending::default();
+        let endpoint = |seed| ::iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let now = Instant::now();
+        assert!(pending.start(endpoint(0), now));
+        for n in 1..=65 {
+            assert!(pending.start(endpoint(n), now));
+            pending.finish(endpoint(n), true, 64);
+        }
+        assert_eq!(pending.cooldown.len(), 64);
+        assert!(pending.start(endpoint(66), now));
+        assert!(!pending.start(endpoint(0), now));
+        assert!(!pending.start(endpoint(65), now));
+        assert!(pending.start(endpoint(65), Instant::now() + HANDSHAKE));
     }
 }

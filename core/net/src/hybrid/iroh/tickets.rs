@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use ya_relay_client::{
     model::{AlternativeAddress, IROH_TICKET_V1, MAX_ADDRESS_BYTES},
     Client,
 };
+use ya_relay_core::server_session::NodeInfo;
 
 use super::{
     delegation::{now, History, Party, Stamp},
@@ -64,7 +66,55 @@ fn decode(bytes: &[u8], map: &RelayMap) -> Option<EndpointAddr> {
 
 pub(super) type Hint = Result<(EndpointAddr, Stamp), &'static str>;
 
-fn published(entries: &[AlternativeAddress], map: &RelayMap, history: &History) -> Hint {
+// The client verifies the signed list for the requested ID, but returns only
+// the entries. For an alias, additionally require both identities to prove
+// possession of the same relay session key. Never trust raw node metadata.
+fn verify_alias(
+    mut node: ya_relay_client::model::Node,
+    owner: NodeId,
+    peer: NodeId,
+) -> Result<(), &'static str> {
+    if node.identities.len() > super::delegation::MAX_PARTY {
+        return Err("rejected");
+    }
+    node.endpoints.clear();
+    let info = NodeInfo::try_from(node).map_err(|_| "rejected")?;
+    if info.identities.first().map(|id| id.node_id) != Some(owner)
+        || !info.authenticated_identities.contains(&owner)
+        || !info.authenticated_identities.contains(&peer)
+    {
+        return Err("rejected");
+    }
+    Ok(())
+}
+
+async fn lookup_node(
+    client: &Client,
+    relays: &RelayDiscovery,
+    peer: NodeId,
+    history: &History,
+) -> Hint {
+    let entries = client
+        .find_alternative_addresses(peer)
+        .await
+        .map_err(|_| "unavailable")?;
+    let (addr, proof) = published(&entries, &relays.0.borrow().map)?;
+    let owner = proof.stamp.default;
+    if owner != peer && !history.known(proof.stamp, peer, now()) {
+        let node = client.find_node(peer).await.map_err(|_| "unavailable")?;
+        verify_alias(node, owner, peer)?;
+    }
+    let stamp = history
+        .remember(proof, now())
+        .map_err(|_| "rejected")?
+        .stamp;
+    Ok((addr, stamp))
+}
+
+fn published(
+    entries: &[AlternativeAddress],
+    map: &RelayMap,
+) -> Result<(EndpointAddr, Party), &'static str> {
     let get = |network: &str| {
         let mut values = entries.iter().filter(|e| e.network == network);
         let value = values.next().ok_or("absent")?;
@@ -77,11 +127,7 @@ fn published(entries: &[AlternativeAddress], map: &RelayMap, history: &History) 
     let at = now();
     let delegation = Party::verify_default(addr.id, get(DELEGATION).map_err(|_| "rejected")?, at)
         .map_err(|_| "rejected")?;
-    let stamp = history
-        .remember(delegation, at)
-        .map_err(|_| "rejected")?
-        .stamp;
-    Ok((addr, stamp))
+    Ok((addr, delegation))
 }
 
 pub(super) fn describe(hint: Hint) -> PeerTicket {
@@ -149,10 +195,12 @@ impl Cache {
                 return hint.clone();
             }
         }
-        let hint = match timeout(LOOKUP_TIMEOUT, client.find_alternative_addresses(peer)).await {
-            Ok(Ok(entries)) => published(&entries, &relays.0.borrow().map, &self.history),
-            _ => Err("unavailable"),
-        };
+        let hint = timeout(
+            LOOKUP_TIMEOUT,
+            lookup_node(client, relays, peer, &self.history),
+        )
+        .await
+        .unwrap_or(Err("unavailable"));
         let ttl = match &hint {
             Ok(_) => {
                 entry.failures = 0;
@@ -176,6 +224,50 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::hybrid::iroh::RelayPool;
+    #[actix_web::test]
+    async fn copied_delegation_cannot_redirect_a_lookup_to_another_owner() {
+        use ya_relay_core::{
+            challenge,
+            crypto::{FallbackCrypto, SessionCrypto},
+            identity::Identity,
+            key::generate,
+        };
+        let signer = generate();
+        let owner = Identity::from(signer.public());
+        let signer2 = generate();
+        let alias = Identity::from(signer2.public());
+        let key = SessionCrypto::generate().unwrap().pub_key();
+        let proofs = challenge::solve::<challenge::ChallengeDigest, _>(
+            vec![0; 16],
+            0,
+            vec![FallbackCrypto::from(signer), FallbackCrypto::from(signer2)],
+            key,
+        )
+        .await
+        .unwrap();
+        let mut node = ya_relay_client::model::Node {
+            identities: vec![(&owner).into(), (&alias).into()],
+            session_pub_key: proofs.session_pub_key,
+            session_key_proofs: proofs.session_sign,
+            ..Default::default()
+        };
+        let other_owner = Identity::from(generate().public()).node_id;
+        assert!(verify_alias(node.clone(), owner.node_id, alias.node_id).is_ok());
+        assert_eq!(
+            verify_alias(node.clone(), other_owner, owner.node_id),
+            Err("rejected")
+        );
+        assert_eq!(
+            verify_alias(node.clone(), other_owner, alias.node_id),
+            Err("rejected")
+        );
+        node.session_key_proofs[1].clear();
+        assert_eq!(
+            verify_alias(node, owner.node_id, alias.node_id),
+            Err("rejected")
+        );
+    }
+
     #[actix_web::test]
     async fn relay_record_preserves_other_transports_and_rejects_stale_keys() {
         use super::super::delegation::Local;
@@ -201,18 +293,21 @@ mod tests {
             let ticket = publication(&addr, &map).unwrap();
             entries = update(entries, Some((ticket, local.publication())));
             assert_eq!(entries.len(), 3);
+            let (decoded, proof) = published(&entries, &map).unwrap();
+            assert_eq!(decoded, addr);
             assert_eq!(
-                published(&entries, &map, &history).unwrap(),
-                (addr, local.party.stamp)
+                history.remember(proof, now()).unwrap().stamp,
+                local.party.stamp
             );
             if seed == 1 {
                 old = entries.clone();
             }
         }
-        assert!(published(&old, &map, &history).is_err());
-        assert!(published(&entries[..2], &map, &history).is_err());
+        let (_, stale) = published(&old, &map).unwrap();
+        assert!(history.remember(stale, now()).is_err());
+        assert!(published(&entries[..2], &map).is_err());
         entries[2].address = old[2].address.clone();
-        assert!(published(&entries, &map, &History::default()).is_err());
+        assert!(published(&entries, &map).is_err());
         assert_eq!(update(entries, None), other);
     }
 

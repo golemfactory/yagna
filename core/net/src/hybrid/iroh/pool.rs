@@ -22,7 +22,7 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    // Includes failed inbound attempts retained for one handshake timeout.
+    // Only failed handshakes consume cooldown entries.
     pub fn pending_limit(&self) -> usize {
         self.handshakes.max(64)
     }
@@ -194,6 +194,37 @@ impl Pool {
         })
     }
 
+    // Every connection that sent Ready needs a receiver until the peer has
+    // stopped using it, including the loser of simultaneous dials.
+    pub fn install(
+        &mut self,
+        new: Rc<Session>,
+        slot: OwnedSemaphorePermit,
+        peer: Option<PeerLease>,
+    ) -> Rc<Session> {
+        let local = new.auth.local.stamp;
+        let key = (local.default, new.auth.remote.stamp.default);
+        let mut selected = new.clone();
+        if let Some(old) = self.get(key) {
+            let same_direction = old.initiated == new.initiated;
+            let prefer_new = new.initiated == (local.endpoint < new.conn.remote_id());
+            let covers = new
+                .auth
+                .remote
+                .ids
+                .iter()
+                .all(|id| old.auth.allows(key.0, *id));
+            if same_direction || prefer_new || !covers {
+                old.drain();
+            } else {
+                new.drain();
+                selected = old;
+            }
+        }
+        self.insert(new, slot, peer);
+        selected
+    }
+
     pub fn insert(
         &mut self,
         session: Rc<Session>,
@@ -201,8 +232,10 @@ impl Pool {
         peer: Option<PeerLease>,
     ) {
         let id = session.conn.stable_id();
-        for &peer in &session.auth.remote.ids {
-            self.routes.insert(peer, id);
+        if !session.draining.get() {
+            for &peer in &session.auth.remote.ids {
+                self.routes.insert(peer, id);
+            }
         }
         self.entries.insert(
             id,
@@ -260,12 +293,10 @@ impl Pool {
         for (&id, entry) in &self.entries {
             let s = &entry.session;
             if now.duration_since(s.created) >= settings.lifetime || !s.auth.valid() {
-                s.draining.set(true);
+                s.drain();
             }
             if s.draining.get() {
-                if s.active() == 0
-                    && now.duration_since(s.idle_since.get()) >= Duration::from_secs(1)
-                {
+                if s.can_close(now) {
                     closed.push(id);
                 }
                 continue;
@@ -289,14 +320,19 @@ impl Pool {
                 .min_by_key(|s| s.created)
                 .filter(|s| now.duration_since(s.created) >= settings.min_idle + settings.sweep)
             {
-                oldest.draining.set(true);
+                oldest.drain();
             }
         }
-        closed.extend(inbound.victims(settings.inbound.high));
-        closed.extend(outbound.victims(settings.outbound.high));
+        for id in inbound
+            .victims(settings.inbound.high)
+            .chain(outbound.victims(settings.outbound.high))
+        {
+            self.entries[&id].session.drain();
+            metrics::counter!("net.iroh.retiring", 1, "reason" => "pressure");
+        }
         for id in closed {
             let s = &self.entries[&id].session;
-            metrics::counter!("net.iroh.retired", 1, "reason" => if s.draining.get() { "drained" } else { "pressure" });
+            metrics::counter!("net.iroh.retired", 1, "reason" => "drained");
             s.conn.close(0u32.into(), b"session retired");
             self.remove(id);
         }

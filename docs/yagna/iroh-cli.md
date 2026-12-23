@@ -19,8 +19,7 @@ does not support them can still carry ordinary GSB traffic.
    one entry in `advertisedRelays`. The current daemon uses an Iroh relay
    for QUIC. The older discovery-only build, including `v0.18.3-rc1`,
    reports only `relaySource` and `relayUrls`. That output confirms relay
-   selection alone. Use daemons with `golem/gsb/2` on both ends. The
-   previous transport prototype uses an incompatible handshake.
+   selection alone. Use daemons with `golem/gsb/1` on both ends.
 
 2. Set `PEER` to the other node's Golem ID. Look up its signed ticket.
 
@@ -119,8 +118,8 @@ yagna --json net sessions --details | jq '.irohConnections[] | {nodeId, directio
 Each direction reports `connections`, `draining`, `highWaterMark`,
 `maxConnections`, `handshakes` and `maxHandshakes`. The direction identifies
 who opened the connection. Either side can start an RPC. A draining
-connection counts towards the maximum until its last RPC finishes and
-the daemon retires the connection. Pending setup can reserve slots before
+connection counts towards the maximum while both peers exchange GOAWAY
+and finish previously reserved calls. Pending setup can reserve slots before
 the connections appear in the authenticated session counts.
 
 A requestor that needs a larger pool can set these variables before starting
@@ -137,7 +136,10 @@ export YA_NET_IROH_OUTBOUND_MAX_HANDSHAKES=64
 ### `net find <node-id>`
 
 The `endpoints` and `encryption` fields describe ya-relay. The optional
-lookup verifies the signed address for the requested ID, including an alias.
+lookup verifies the signed address for the requested ID. A new alias can
+require a second relay query for the default and alias session proofs. An
+Iroh connection also checks the target's own delegation before sending
+the caller's identities.
 The CLI preserves the UDP result if the additional lookup fails. An unknown
 node still fails the ordinary lookup.
 

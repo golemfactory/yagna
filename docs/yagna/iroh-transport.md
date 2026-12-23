@@ -138,11 +138,10 @@ are outside the delivery guarantee.
 
 ## Mutual authentication
 
-Use ALPN `golem/gsb/2`. Wait for the full TLS handshake and check
+Use ALPN `golem/gsb/1`. Wait for the full TLS handshake and check
 [Connection::remote_id()](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.remote_id).
 Reject a self-connection or a mismatch with the dialled endpoint. Do not
-accept early data. The previous experimental ALPN cannot negotiate this
-protocol. Automatic routing can still use ya-relay before submission.
+accept early data. Automatic routing can use ya-relay before submission.
 
 ### Endpoint delegations
 
@@ -171,19 +170,27 @@ while the old set is valid. Only the supervisor needs access to a signer.
 Local lock and unlock events invalidate sessions, refresh the unlocked set
 and rotate the endpoint key. Suspend Iroh if identity events are unavailable.
 
-Remember up to 262144 latest identity bindings in RAM. Reject older issue
+Keep active bindings and up to 262144 inactive bindings in RAM. Reject older issue
 times and conflicting bindings at the same time. Permit reuse of an identical
-binding. A new default delegation invalidates its old alias set. On overflow
-refuse new entries until expired records are removed. A disconnect evicts
-ticket hints and retains this history. A restart loses it. A relay or an
-incoming peer can present a still-valid older delegation until the receiver
+binding. A new default delegation invalidates its old alias set. Remove the
+least recently recorded inactive bindings under pressure. Keep all bindings
+used by live sessions until their last session ends. A disconnect evicts
+ticket hints and retains the latest timestamps. Eviction or a restart loses
+that history. A relay or an incoming peer can present a still-valid older
+delegation until the receiver
 learns about a newer one. A signature alone does not prove freshness.
 Using that delegation also requires control of the corresponding Iroh key.
 
 ### First bidirectional stream
 
 The dialler C verifies the [signed alternative address](https://github.com/golemfactory/ya-relay/blob/029360c95792d32ad9f70948fbd1a25453c0a40f/docs/alternative-addresses.md)
-for the requested ID and the default delegation before sending credentials.
+for the requested ID. Require a delegation signed by that ID for a default
+lookup. For a previously unknown alias, also request the relay's node record.
+Use the relay library to verify signatures by both the requested alias and
+the delegated default on the same relay session key. Check that the default
+matches the first authenticated identity. Reject discrepancies before updating
+history. The two relay responses are independent. Require the target's own
+Iroh proof before disclosing the dialler's aliases.
 The acceptor S looks up C by its authenticated endpoint ID. An incoming
 peer can supply its credentials directly without a reverse relay lookup.
 
@@ -191,6 +198,8 @@ peer can supply its credentials directly without a reverse relay lookup.
 | --- | --- | --- |
 | C | 1 · Hello | Send an empty payload. |
 | S | 2 · Authorize | Request credentials only if S has no current binding for C. The payload is empty. |
+| C | 5 · Target, optional | After Authorize, request the 20-byte target ID if the dialler lacks its current signed alias delegation. |
+| S | 6 · Target proof | Send only the default and requested alias proofs. C verifies both for this endpoint before it can disclose its identities. |
 | C | 3 · Delegations | On Authorize, send all unlocked identities with their proofs. S verifies the batch and applies the peer limit. |
 | S | 4 · Ready | Echo C's known issue time, identity count and IDs, then append S's full signed batch. A known C receives this immediately after Hello. |
 | C | 3 · Delegations, optional | If Ready omitted identities, send the default proof and missing proofs. On renewal send the full new batch. |
@@ -206,7 +215,8 @@ of the other party. Only the default delegation is public in discovery.
 C finishes its send half after a valid Ready confirms its full set. That
 FIN can travel with the first RPC. S waits for FIN before dispatch. End
 the control stream after authentication. A known complete set takes one
-application round trip. A cold or incomplete set takes two.
+application round trip. A cold or incomplete set takes two. A cold call to an
+alias without a cached proof needs one more round trip to prove the target.
 
 ### Per-call authorization
 
@@ -359,13 +369,16 @@ its stream. No application-level response multiplexer is needed for Iroh.
 1. Coalesce concurrent dials to the same endpoint across aliases. Reuse an
    authenticated incoming connection for reverse calls. On simultaneous
    dials, prefer the connection initiated by the smaller endpoint ID when
-   both are ready. Keep a live route until its streams drain. Never move or
+   both are ready. For two connections in the same direction, keep the newer
+   one. Run the receiver on both connections until the spare drains. Never move or
    replay an in-flight call. Retire a spare connection only when idle.
 2. Admit calls through a bounded FIFO per direction. Serialize **only**
    route choice and [`open_bi()`](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.open_bi)
    in submission order. Give each call its own stream, decoder, reply
    channel and cancellation state. Wait for stream credit with a deadline.
-   Never shift a queued call to another transport merely to bypass congestion.
+   The five-second Iroh setup deadline includes waiting for QUIC credit and
+   the outgoing frame permit. This leaves time for automatic fallback within
+   the ten-second route deadline.
 3. Write exactly one existing GSB `CallRequest` and finish the request half.
    No separate RPC preface is needed. Each frame is the existing
    `u32be(length) || protobuf Packet` from `codec::encode_message`. The
@@ -386,7 +399,10 @@ its stream. No application-level response multiplexer is needed for Iroh.
 5. On the reverse half, preserve the GSB request ID and return zero or
    more `Part` frames followed by a single terminal `Full` and FIN. Preserve
    existing error replies and the empty terminal marker from `reply_eos`.
-   A `no_reply` push receives only FIN. Deliver chunks in order with
+   A `no_reply` push receives only FIN. Both ends use a ten-second push
+   deadline. Return `CallReplyBadRequest` for an unmapped public service.
+   A stream stop cancels the reply pump. Restart the five-minute idle
+   timeout on each response chunk. Deliver chunks in order with
    backpressure. Premature EOF, a wrong request ID or extra frames fail
    that stream. Hold the terminal response until FIN and enforce a deadline.
    Do not interpret FIN alone as a successful GSB reply.
@@ -440,10 +456,10 @@ capped at the corresponding connection maximum.
 | `YA_NET_IROH_SESSION_LIFETIME_SECS` | 1800 | 1–86400 |
 
 Each sweep considers the two directions separately. Above the high water
-mark it closes up to one eighth of the excess, rounded up, starting with
+mark it starts draining up to one eighth of the excess, rounded up, starting with
 the least recently used idle sessions. An eligible session has no RPC
 streams and has been idle for at least the configured minimum. At 64
-inbound sessions with the default settings the first sweep can close
+inbound sessions with the default settings the first sweep can select
 two idle connections. It leaves the outbound pool alone.
 
 At the hard limit, a new arrival cannot displace an existing connection.
@@ -455,17 +471,28 @@ rotation. It checks the per-peer limit independently for a verified Golem
 default ID and an Iroh endpoint ID. Aliases share the default ID's budget.
 Separate identities on separate endpoints can still compete for slots.
 
-The lifetime check runs on each sweep. A draining session takes no new
-calls. Existing calls can finish. The daemon closes the session on a later
-sweep when it has no active streams and has been idle for at least one
-second. Explicit disconnect, identity changes and connection failures can
-still interrupt calls. The hard limit counts sessions that are draining.
+The lifetime check runs on each sweep. Each side reserves one unidirectional
+stream for GOAWAY. The retiring side stops opening RPCs and sends byte 1
+followed by the first unused bidirectional stream index as a big-endian
+`u64`. Its peer stops opening RPCs and sends its own cutoff. Continue to
+accept requests reserved below the peer's cutoff, including requests that
+arrive after GOAWAY. Each endpoint sends FIN once its active calls finish.
+Close an idle session after mutual acknowledgement. Limit the wait for
+a reciprocal header to ten seconds and retire an unresponsive session
+after twenty idle seconds. Explicit disconnect, identity changes and
+connection failures can still interrupt calls. The hard limit counts
+sessions that are draining. A failed handshake puts only that endpoint on
+cooldown. When that list fills, discard the oldest cooldown.
 A local `connection-limit` does not trigger a peer failure backoff. An
 unsent automatic request can fall back to ya-relay.
 
 The limits describe capacity. Actual throughput and memory use depend on
 the workload. The RPC limits remain 16 streams per connection per direction
-and 32 inbound plus 32 outbound RPC streams across the daemon. The router
+and two pools of 32 frame permits across the daemon. A receiver can wait
+with one accepted stream per connection when read permits run out. Release
+the read permit at dispatch and the write permit after sending the request.
+Reacquire capacity to buffer each reply. A slow handler waiting for the
+next chunk does not occupy a frame permit. The router
 allows up to the larger of 256 and the outbound connection maximum in
 pending route queues, with a shared 64 MiB limit on queued frame bytes.
 See [CLI diagnostics](iroh-cli.md#inspect-connection-budgets).
@@ -497,7 +524,7 @@ component. It describes the evidence to collect before rollout.
 | 2a | Add bounded discovery, ticket validation and connection pooling. | Test absent, invalid, oversized, stale and disallowed tickets, negative caching, timeouts, concurrent lookups and old relay behavior. |
 | 2b | Check proofs on the control stream before GSB dispatch. | Connect two real endpoints through a test Iroh relay and over controlled direct IP. Check cold and known peers, renewal, expiry, key rotation, forged aliases, wrong endpoint, alias lock and simultaneous dials. |
 | 3a | Extract transport selection, reply paths and common dispatch. Keep the relay path active. | Compare GSB frame bytes, caller validation, errors, pushes and streaming replies against the baseline. Verify strict and compatibility builds. |
-| 3b | Support `golem/gsb/2` for Reliable calls. Open one stream per RPC. | Verify concurrent forward and reverse calls, ordered dispatch, independent completion, cancellation, bounded memory and fallback with real Yagna processes. |
+| 3b | Support `golem/gsb/1` for Reliable calls. Open one stream per RPC. | Verify concurrent forward and reverse calls, ordered dispatch, independent completion, cancellation, bounded memory and fallback with real Yagna processes. |
 | 3c | Add local diagnostics and the [network CLI](iroh-cli.md). | Snapshot existing contracts and test route selection, forced probes, mixed versions and disconnect races. |
 | 3d | Publish automatically and prefer authenticated Iroh. | Test fresh installations with no environment settings, explicit opt-out, legacy peers, relay upgrades and rollback. Verify release builds include support. |
 | 4 | Evaluate Transfer on dedicated per-call streams with separate quotas and priorities. | Measure tail latency, throughput and peak memory under concurrent transfers and short calls. Keep Transfer on ya-relay until both peers explicitly support it. |
