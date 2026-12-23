@@ -272,6 +272,44 @@ impl RpcMessage for GetRunningCommand {
     type Error = RpcMessageError;
 }
 
+/// Get the address of the ExeUnit's own iroh endpoint.
+///
+/// Returns a full iroh ticket: public key, relay and direct addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetExeUnitAddress {
+    pub activity_id: String,
+}
+
+impl RpcMessage for GetExeUnitAddress {
+    const ID: &'static str = "GetExeUnitAddress";
+    type Item = String;
+    type Error = RpcMessageError;
+}
+
+/// Add a machine whose connections to the ExeUnit's iroh endpoint may run
+/// commands in the activity.
+///
+/// The key of the ticket carries the permission. The same key added again
+/// refreshes its addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddControlMachine {
+    pub activity_id: String,
+    /// Full iroh ticket of the control machine.
+    pub iroh_public_details: String,
+    // Open: the shape is not settled. The ExeUnit only stores these addresses,
+    // unchecked; VPN traffic over the endpoints is a later iteration.
+    #[serde(default)]
+    pub vpn: HashMap<String, String>, // network id -> IP of the machine
+}
+
+impl RpcMessage for AddControlMachine {
+    const ID: &'static str = "AddControlMachine";
+    type Item = ();
+    type Error = RpcMessageError;
+}
+
 /// Local activity bus API (used by ExeUnit).
 ///
 /// Should be accessible only from local service bus (not via net ie. from remote hosts).

@@ -19,6 +19,7 @@ use ya_persistence::executor::DbExecutor;
 use ya_service_api_web::middleware::Identity;
 use ya_service_bus::{timeout::IntoTimeoutFuture, RpcEndpoint};
 
+use super::link;
 use crate::common::*;
 use crate::dao::ActivityDao;
 use crate::{error::Error, Result};
@@ -141,6 +142,7 @@ async fn destroy_activity(
         .send(msg)
         .timeout(timeout_margin(query.timeout)?)
         .await???;
+    link::forget(&path.activity_id);
 
     set_persisted_state(
         &db,
@@ -185,10 +187,10 @@ async fn exec(
         timeout: query.timeout,
     };
 
-    ya_net::from(id.identity)
+    let provider = ya_net::from(id.identity)
         .to(*agreement.provider_id())
-        .service(&activity::exeunit::bus_id(&path.activity_id))
-        .send(msg)
+        .service(&activity::exeunit::bus_id(&path.activity_id));
+    link::send(&provider, &path.activity_id, msg)
         .timeout(timeout_margin(query.timeout)?)
         .await???;
 
@@ -231,10 +233,10 @@ async fn await_results(
         command_index: query.command_index,
     };
 
-    let results = ya_net::from(id.identity)
+    let provider = ya_net::from(id.identity)
         .to(*agreement.provider_id())
-        .service_transfer(&activity::exeunit::bus_id(&path.activity_id))
-        .send(msg)
+        .service_transfer(&activity::exeunit::bus_id(&path.activity_id));
+    let results = link::send(&provider, &path.activity_id, msg)
         .timeout(timeout_margin(query.timeout)?)
         .await???;
 
@@ -252,10 +254,10 @@ fn stream_results(
     };
 
     let seq = AtomicU64::new(0);
-    let stream = ya_net::from(id.identity)
+    let provider = ya_net::from(id.identity)
         .to(*agreement.provider_id())
-        .service_transfer(&activity::exeunit::bus_id(&path.activity_id))
-        .call_streaming(msg)
+        .service_transfer(&activity::exeunit::bus_id(&path.activity_id));
+    let stream = link::call_streaming(&provider, &path.activity_id, msg)
         .map(|item| match item {
             Ok(result) => result.map_err(Error::from),
             Err(e) => Err(Error::from(e)),

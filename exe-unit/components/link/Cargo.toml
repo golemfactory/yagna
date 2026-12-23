@@ -1,0 +1,20 @@
+[package]
+name = "ya-exeunit-link"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ya-service-bus = { workspace = true }
+ya-utils-networking = { workspace = true, features = ["dns"] }
+
+anyhow = "1.0"
+futures = "0.3"
+# The versions and features of ya-net.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+iroh-tickets = "=1.0.0"
+log = "0.4"
+tokio = { version = "1", features = ["rt", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[lints]
+workspace = true

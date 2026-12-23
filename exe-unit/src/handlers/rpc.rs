@@ -240,6 +240,45 @@ impl<R: Runtime> Handler<RpcStreamCall<StreamExecBatchResults>> for ExeUnit<R> {
     }
 }
 
+#[cfg(feature = "iroh")]
+impl<R: Runtime> Handler<RpcEnvelope<GetExeUnitAddress>> for ExeUnit<R> {
+    type Result = <RpcEnvelope<GetExeUnitAddress> as Message>::Result;
+
+    fn handle(
+        &mut self,
+        msg: RpcEnvelope<GetExeUnitAddress>,
+        _: &mut Self::Context,
+    ) -> Self::Result {
+        self.ctx.verify_request(msg.caller(), &msg.activity_id)?;
+
+        match &self.link {
+            Some(link) => Ok(link.ticket()),
+            None => Err(RpcMessageError::Service("No link endpoint".to_string())),
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
+impl<R: Runtime> Handler<RpcEnvelope<AddControlMachine>> for ExeUnit<R> {
+    type Result = <RpcEnvelope<AddControlMachine> as Message>::Result;
+
+    fn handle(
+        &mut self,
+        msg: RpcEnvelope<AddControlMachine>,
+        _: &mut Self::Context,
+    ) -> Self::Result {
+        self.ctx.verify_request(msg.caller(), &msg.activity_id)?;
+
+        let caller = msg.caller().to_string();
+        match &self.link {
+            Some(link) => link
+                .admit(caller, msg.into_inner())
+                .map_err(RpcMessageError::BadRequest),
+            None => Err(RpcMessageError::Service("No link endpoint".to_string())),
+        }
+    }
+}
+
 #[cfg(feature = "sgx")]
 impl<R: Runtime> Handler<RpcEnvelope<sgx::CallEncryptedService>> for ExeUnit<R> {
     type Result = ResponseFuture<Result<Vec<u8>, RpcMessageError>>;
