@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -9,14 +8,12 @@ use futures::channel::oneshot::Canceled;
 use futures::channel::{mpsc, oneshot};
 use futures::{future, future::BoxFuture, Future, FutureExt, SinkExt, StreamExt, TryFutureExt};
 use smoltcp::iface::Route;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
-use ya_utils_networking::vpn::socket::TCP_CONN_TIMEOUT;
-use ya_utils_networking::vpn::stack::interface::{add_iface_address, add_iface_route, tap_iface};
-
 use crate::message::*;
+use crate::stack::{self, Stack, TCP_CONN_TIMEOUT};
 use crate::Result;
 
 use ya_core_model::activity::{VpnControl, VpnPacket};
@@ -24,9 +21,7 @@ use ya_core_model::NodeId;
 use ya_service_bus::typed::{self, Endpoint};
 use ya_service_bus::{actix_rpc, RpcEndpoint, RpcEnvelope, RpcRawCall};
 use ya_utils_networking::vpn::common::{to_ip, to_net};
-use ya_utils_networking::vpn::stack::{
-    self as net, EgressReceiver, IngressEvent, IngressReceiver, StackConfig,
-};
+use ya_utils_networking::vpn::stack::EgressReceiver;
 use ya_utils_networking::vpn::*;
 
 pub struct VpnSupervisor {
@@ -213,8 +208,8 @@ impl VpnSupervisor {
 pub struct Vpn {
     node_id: String,
     vpn: Network<network::DuoEndpoint<Endpoint>>,
-    stack_network: net::Network,
-    connections_tcp: HashMap<SocketDesc, InternalTcpConnection>,
+    stack_network: Stack,
+    connections_tcp: HashMap<stack::ConnectionMeta, InternalTcpConnection>,
     connections_raw: HashMap<RawSocketDesc, InternalRawConnection>,
 }
 
@@ -222,7 +217,7 @@ impl Vpn {
     pub fn new(
         node_id: NodeId,
         vpn: Network<network::DuoEndpoint<Endpoint>>,
-        stack_network: net::Network,
+        stack_network: Stack,
     ) -> Self {
         Self {
             node_id: node_id.to_string(),
@@ -241,24 +236,15 @@ impl Actor for Vpn {
         let id = self.vpn.id();
         let vpn_url = gsb_local_url(id);
         let addr = ctx.address();
-        self.stack_network.spawn_local();
+        ctx.spawn(self.stack_network.clone().run().into_actor(self));
 
         actix_rpc::bind(&vpn_url, addr.clone().recipient());
         actix_rpc::bind_raw(&format!("{vpn_url}/raw"), addr.clone().recipient());
-
-        let ingress_rx = self
-            .stack_network
-            .ingress_receiver()
-            .expect("Ingress receiver already taken");
 
         let egress_rx = self
             .stack_network
             .egress_receiver()
             .expect("Egress receiver already taken");
-
-        vpn_ingress_handler(ingress_rx, addr.clone(), id.clone())
-            .into_actor(self)
-            .spawn(ctx);
 
         vpn_egress_handler(egress_rx, addr, id.clone())
             .into_actor(self)
@@ -292,7 +278,6 @@ impl Handler<GetAddresses> for Vpn {
     fn handle(&mut self, _: GetAddresses, _: &mut Self::Context) -> Self::Result {
         Ok(self
             .stack_network
-            .stack
             .addresses()
             .into_iter()
             .map(|ip| ya_client_model::net::Address { ip: ip.to_string() })
@@ -323,7 +308,7 @@ impl Handler<AddAddress> for Vpn {
             return Err(Error::IpAddrNotAllowed(ip));
         }
 
-        self.stack_network.stack.add_address(cidr);
+        self.stack_network.add_address(cidr)?;
         self.vpn.add_address(&msg.address)?;
         Ok(())
     }
@@ -442,11 +427,22 @@ impl Handler<ConnectTcp> for Vpn {
 
                 let (tx, rx) = mpsc::channel(1);
 
+                let reader =
+                    vpn_ingress_handler(this.stack_network.clone(), stack_connection, tx.clone())
+                        .into_actor(this)
+                        .map(move |reason, _, ctx| {
+                            ctx.address().do_send(DisconnectTcp {
+                                desc: stack_connection.meta,
+                                reason,
+                            });
+                        });
+
                 this.connections_tcp.insert(
-                    stack_connection.meta.into(),
+                    stack_connection.meta,
                     InternalTcpConnection {
                         stack_connection,
                         ingress_tx: tx,
+                        reader: ctx.spawn(reader),
                     },
                 );
 
@@ -495,7 +491,7 @@ impl Handler<ConnectRaw> for Vpn {
 impl Handler<DisconnectTcp> for Vpn {
     type Result = <DisconnectTcp as Message>::Result;
 
-    fn handle(&mut self, msg: DisconnectTcp, _: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, msg: DisconnectTcp, ctx: &mut Self::Context) -> Self::Result {
         match self.connections_tcp.remove(&msg.desc) {
             Some(mut connection) => {
                 log::info!(
@@ -505,10 +501,9 @@ impl Handler<DisconnectTcp> for Vpn {
                 );
 
                 connection.ingress_tx.close_channel();
+                ctx.cancel_future(connection.reader);
 
-                self.stack_network
-                    .stack
-                    .disconnect(connection.stack_connection.handle);
+                self.stack_network.disconnect(connection.stack_connection);
 
                 Ok(())
             }
@@ -551,8 +546,8 @@ impl Handler<DisconnectRaw> for Vpn {
 impl Handler<Packet> for Vpn {
     type Result = ActorResponse<Self, Result<()>>;
 
-    fn handle(&mut self, pkt: Packet, ctx: &mut Self::Context) -> Self::Result {
-        match self.connections_tcp.get(&pkt.meta.into()).cloned() {
+    fn handle(&mut self, pkt: Packet, _: &mut Self::Context) -> Self::Result {
+        match self.connections_tcp.get(&pkt.meta).cloned() {
             Some(connection) => {
                 // packet tracing is also done when the packet data is no longer available,
                 // so we have to make a temporary copy. This incurs no runtime overhead on builds
@@ -573,8 +568,11 @@ impl Handler<Packet> for Vpn {
                     })
                     .map_err(|e| Error::Other(e.to_string()));
 
-                ctx.spawn(fut.into_actor(self).map(move |result, this, ctx| {
-                    if let Err(e) = result {
+                // Replied to once the data is in the socket's send buffer. The sender
+                // (`VpnWebSocket::forward`) waits for the reply before the next packet,
+                // so the stack has one write at a time per connection, in order.
+                ActorResponse::r#async(fut.into_actor(self).map(move |result, this, ctx| {
+                    if let Err(e) = &result {
                         log::warn!(
                             "[vpn: {}] error while sending egress Packet to stack at remote: {} err: {}",
                             connection.stack_connection.meta.remote,
@@ -583,12 +581,12 @@ impl Handler<Packet> for Vpn {
                         );
 
                         ctx.address().do_send(DisconnectTcp {
-                            desc: connection.stack_connection.meta.into(),
+                            desc: connection.stack_connection.meta,
                             reason: DisconnectReason::ConnectionError,
                         });
                     }
-                }));
-                ActorResponse::reply(Ok(()))
+                    result
+                }))
             }
             None => ActorResponse::reply(Err(Error::ConnectionError(format!(
                 "no connection to remote: {:?}",
@@ -693,63 +691,6 @@ impl Handler<RpcRawCall> for Vpn {
     }
 }
 
-/// Handle ingress event from stack
-impl Handler<Ingress> for Vpn {
-    type Result = ActorResponse<Self, Result<()>>;
-
-    fn handle(&mut self, msg: Ingress, ctx: &mut Self::Context) -> Self::Result {
-        match msg.event {
-            IngressEvent::InboundConnection { desc } => {
-                log::debug!(
-                    "[vpn] ingress: connection to {:?} ({}) from {:?}",
-                    desc.local,
-                    desc.protocol,
-                    desc.remote
-                );
-                ActorResponse::reply(Ok(()))
-            }
-            IngressEvent::Disconnected { desc } => {
-                log::debug!(
-                    "[vpn] ingress: disconnect {:?} ({}) by {:?}",
-                    desc.local,
-                    desc.protocol,
-                    desc.remote,
-                );
-                ctx.address().do_send(DisconnectTcp {
-                    desc,
-                    reason: DisconnectReason::SocketClosed,
-                });
-
-                ActorResponse::reply(Ok(()))
-            }
-            IngressEvent::Packet { payload, desc, .. } => {
-                ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Ingress>", { &payload });
-
-                if let Some(mut connection) = self.connections_tcp.get(&desc).cloned() {
-                    log::debug!("[vpn] ingress proxy: send to {:?}", desc.local);
-
-                    let fut = async move { connection.ingress_tx.send(payload).await }
-                        .into_actor(self)
-                        .map(move |res, _, ctx| {
-                            res.map_err(|e| {
-                                ctx.address().do_send(DisconnectTcp {
-                                    desc,
-                                    reason: DisconnectReason::SinkClosed,
-                                });
-
-                                Error::Other(e.to_string())
-                            })
-                        });
-                    ActorResponse::r#async(fut)
-                } else {
-                    log::debug!("[vpn] ingress proxy: no connection to {:?}", desc);
-                    ActorResponse::reply(Ok(()))
-                }
-            }
-        }
-    }
-}
-
 /// Handle egress event from stack
 impl Handler<Egress> for Vpn {
     type Result = ActorResponse<Self, Result<()>>;
@@ -807,6 +748,7 @@ impl Handler<Shutdown> for Vpn {
 struct InternalTcpConnection {
     pub stack_connection: stack::Connection,
     pub ingress_tx: mpsc::Sender<Vec<u8>>,
+    pub reader: SpawnHandle,
 }
 
 #[derive(Debug, Clone)]
@@ -814,72 +756,46 @@ struct InternalRawConnection {
     pub src_tx: mpsc::Sender<Vec<u8>>,
 }
 
-async fn vpn_ingress_handler(rx: IngressReceiver, addr: Addr<Vpn>, vpn_id: String) {
-    let mut rx = UnboundedReceiverStream::new(rx);
-    while let Some(event) = rx.next().await {
-        if let Err(e) = addr
-            .send(Ingress {
-                event: event.clone(),
-            })
-            .await
-        {
-            log::error!(
-                "[vpn: {}] ingress event handler returned error: {}",
-                vpn_id,
-                e
-            );
+/// Forwards what a connection receives to its websocket. Data is taken from
+/// the socket once the websocket has taken the data before, so a slow websocket
+/// closes the TCP window of its own connection and holds up no other.
+async fn vpn_ingress_handler(
+    stack: Stack,
+    connection: stack::Connection,
+    mut ingress_tx: mpsc::Sender<Vec<u8>>,
+) -> DisconnectReason {
+    while let Some(payload) = stack.recv(connection).await {
+        ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Ingress>", { &payload });
 
-            addr.do_send(DisconnectTcp {
-                desc: match event {
-                    IngressEvent::InboundConnection { desc } => desc,
-                    IngressEvent::Disconnected { desc } => desc,
-                    IngressEvent::Packet { desc, .. } => desc,
-                },
-                reason: DisconnectReason::ConnectionError,
-            });
+        if ingress_tx.send(payload).await.is_err() {
+            return DisconnectReason::SinkClosed;
         }
     }
-
-    log::warn!("[vpn: {}] ingress handler stopped", vpn_id);
+    DisconnectReason::SocketClosed
 }
 
 async fn vpn_egress_handler(rx: EgressReceiver, addr: Addr<Vpn>, vpn_id: String) {
     let mut rx = UnboundedReceiverStream::new(rx);
     while let Some(event) = rx.next().await {
-        if let Err(e) = addr
-            .send(Egress {
-                event: event.clone(),
-            })
-            .await
-        {
+        if let Err(e) = addr.send(Egress { event }).await {
             log::error!(
                 "[vpn: {}] egress event handler returned error: {}",
                 vpn_id,
                 e
             );
-
-            if let Some((desc, ..)) = event.desc {
-                addr.do_send(DisconnectTcp {
-                    desc,
-                    reason: DisconnectReason::ConnectionError,
-                });
-            } else {
-                log::warn!(
-                    "[vpn: {}] egress event handler couldn't disconnect: no desc available",
-                    vpn_id
-                );
-            }
         }
     }
 
     log::warn!("[vpn: {}] egress handler stopped", vpn_id);
 }
 
-fn net_route(ip: IpAddr) -> Result<Route> {
-    Ok(match ip {
-        IpAddr::V4(a) => Route::new_ipv4_gateway(a.into()),
-        IpAddr::V6(a) => Route::new_ipv6_gateway(a.into()),
-    })
+fn net_route(net: IpCidr, gateway: IpAddr) -> Route {
+    Route {
+        cidr: net,
+        via_router: gateway.into(),
+        preferred_until: None,
+        expires_at: None,
+    }
 }
 
 fn gsb_local_url(net_id: &str) -> String {
@@ -927,16 +843,18 @@ impl ArbiterExt for Arbiter {
 
 fn create_ethernet_addr(ip: IpCidr) -> Result<EthernetAddress> {
     match ip.address() {
-        IpAddress::Ipv4(ip4) => Ok(EthernetAddress([
-            0xA0, 0x13, ip4.0[0], ip4.0[1], ip4.0[2], ip4.0[3],
-        ])),
-        IpAddress::Ipv6(ip6) => Ok(EthernetAddress([
-            0xA0, 0x13, ip6.0[12], ip6.0[13], ip6.0[14], ip6.0[15],
-        ])),
-        _ => Err(Error::Other(format!(
-            "Could not create ethernet addr from ip: {:?}",
-            ip
-        ))),
+        IpAddress::Ipv4(ip4) => {
+            let ip4 = ip4.octets();
+            Ok(EthernetAddress([
+                0xA0, 0x13, ip4[0], ip4[1], ip4[2], ip4[3],
+            ]))
+        }
+        IpAddress::Ipv6(ip6) => {
+            let ip6 = ip6.octets();
+            Ok(EthernetAddress([
+                0xA0, 0x13, ip6[12], ip6[13], ip6[14], ip6[15],
+            ]))
+        }
     }
 }
 
@@ -944,22 +862,11 @@ fn create_stack_network(
     node_ip: IpCidr,
     network_ip: IpCidr,
     network_gateway: IpAddr,
-) -> Result<net::Network> {
-    let config = Rc::new(StackConfig::default());
-
+) -> Result<Stack> {
     let ethernet_addr = create_ethernet_addr(node_ip)?;
+    let route = net_route(network_ip, network_gateway);
 
-    let mut iface = tap_iface(
-        HardwareAddress::Ethernet(ethernet_addr),
-        config.max_transmission_unit,
-    );
-
-    add_iface_address(&mut iface, node_ip);
-    add_iface_route(&mut iface, network_ip, net_route(network_gateway)?);
-
-    let stack = net::Stack::new(iface, config.clone());
-
-    Ok(net::Network::new("vpn", config, stack))
+    Ok(Stack::new(ethernet_addr, node_ip, route))
 }
 
 #[cfg(test)]
