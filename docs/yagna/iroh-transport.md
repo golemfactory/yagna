@@ -173,8 +173,9 @@ and rotate the endpoint key. Suspend Iroh if identity events are unavailable.
 Keep active bindings and up to 262144 inactive bindings in RAM. Reject older issue
 times and conflicting bindings at the same time. Permit reuse of an identical
 binding. A new default delegation invalidates its old alias set. Remove the
-least recently recorded inactive bindings under pressure. Keep all bindings
-used by live sessions until their last session ends. A disconnect evicts
+least recently recorded inactive bindings under pressure. Use a monotonic
+sequence to order entries even within one batch. Keep all bindings used by
+live sessions until their last session ends. A disconnect evicts
 ticket hints and retains the latest timestamps. Eviction or a restart loses
 that history. A relay or an incoming peer can present a still-valid older
 delegation until the receiver
@@ -478,9 +479,11 @@ followed by the first unused bidirectional stream index as a big-endian
 accept requests reserved below the peer's cutoff, including requests that
 arrive after GOAWAY. Each endpoint sends FIN once its active calls finish.
 Close an idle session after mutual acknowledgement. Limit the wait for
-a reciprocal header to ten seconds and retire an unresponsive session
-after twenty idle seconds. Explicit disconnect, identity changes and
-connection failures can still interrupt calls. The hard limit counts
+a reciprocal header to ten seconds. If the exchange fails or times out,
+stop accepting new RPC streams. Finish admitted calls, including any stream
+waiting for a read permit. Retire the unresponsive session after twenty
+idle seconds. Explicit disconnect, identity changes and connection failures
+can still interrupt calls. The hard limit counts
 sessions that are draining. A failed handshake puts only that endpoint on
 cooldown. When that list fills, discard the oldest cooldown.
 A local `connection-limit` does not trigger a peer failure backoff. An

@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
 use std::rc::Rc;
-use std::time::Instant;
 
 use ::iroh::EndpointId;
 use anyhow::{ensure, Result};
@@ -178,7 +177,7 @@ impl Local {
 
 struct Binding {
     stamp: Stamp,
-    touched: Instant,
+    touched: u64,
     pins: usize,
 }
 
@@ -186,10 +185,17 @@ struct Binding {
 struct Records {
     latest: HashMap<NodeId, Binding>,
     endpoints: HashMap<EndpointId, Party>,
-    inactive: BTreeSet<(Instant, [u8; 20])>,
+    inactive: BTreeSet<(u64, [u8; 20])>,
+    sequence: u64,
 }
 
 impl Records {
+    // Use insertion order even when a whole batch is processed in one clock tick.
+    fn next_touch(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
     fn stamp(&self, id: NodeId) -> Option<Stamp> {
         self.latest.get(&id).map(|b| b.stamp)
     }
@@ -259,8 +265,8 @@ impl History {
             }
         }
         ensure!(party.ids.len() <= MAX_PARTY, "too many identities");
-        let touched = Instant::now();
         for &id in &party.ids {
+            let touched = records.next_touch();
             let mut pins = 0;
             if let Some(old) = records.latest.remove(&id) {
                 records.inactive.remove(&(old.touched, id.into_array()));
@@ -281,8 +287,8 @@ impl History {
                 records.inactive.insert((touched, id.into_array()));
             }
         }
-        records.trim(MAX_IDS);
         records.endpoints.insert(stamp.endpoint, party.clone());
+        records.trim(MAX_IDS);
         Ok(party)
     }
 
@@ -306,8 +312,8 @@ impl History {
 
     pub fn unpin(&self, party: &Party) {
         let mut records = self.0.borrow_mut();
-        let touched = Instant::now();
         for &id in &party.ids {
+            let touched = records.next_touch();
             let entry = records.latest.get_mut(&id).unwrap();
             entry.pins -= 1;
             if entry.pins == 0 {
@@ -415,6 +421,40 @@ mod tests {
         cache.expire(3 * DAY);
         assert!(cache.0.borrow().inactive.is_empty());
         assert!(cache.0.borrow().endpoints.is_empty());
+    }
+
+    #[test]
+    fn eviction_preserves_new_proofs_even_when_ids_sort_first() {
+        let cache = History::default();
+        let make = |n| {
+            let default = NodeId::from([n; 20]);
+            Party {
+                stamp: Stamp {
+                    default,
+                    endpoint: endpoint(n),
+                    issued: DAY,
+                },
+                ids: vec![default, NodeId::from([n - 1; 20])],
+            }
+        };
+        let old = cache.remember(make(9), DAY).unwrap();
+        cache.pin(&old).unwrap();
+        cache.unpin(&old);
+        let fresh = cache.remember(make(2), DAY).unwrap();
+        {
+            let mut records = cache.0.borrow_mut();
+            // The default and alias of a single batch also have a strict order.
+            assert!(records.latest[&fresh.ids[0]].touched < records.latest[&fresh.ids[1]].touched);
+            records.trim(2);
+            assert_eq!(records.endpoints.len(), 1);
+            assert!(!records.endpoints.contains_key(&old.stamp.endpoint));
+        }
+        cache.pin(&fresh).unwrap();
+        assert_eq!(
+            cache.current(fresh.stamp.endpoint, DAY),
+            Some(fresh.clone())
+        );
+        cache.unpin(&fresh);
     }
 
     #[test]

@@ -110,7 +110,10 @@ impl Session {
         tokio::pin!(receive, send);
         let (mut tx, mut rx) = tokio::select! {
             tx = &mut send => (tx?, timeout(READ_TIMEOUT, receive).await??),
-            rx = &mut receive => (timeout(READ_TIMEOUT, send).await??, rx?),
+            rx = &mut receive => {
+                let rx = rx?;
+                (timeout(READ_TIMEOUT, send).await??, rx)
+            }
         };
         while self.active() != 0 {
             self.idle.notified().await;
@@ -119,6 +122,14 @@ impl Session {
         ensure!(rx.read(&mut [0]).await?.is_none(), "trailing GOAWAY data");
         self.drained.set(true);
         Ok(())
+    }
+
+    fn accepts(&self, rx: &RecvStream) -> bool {
+        self.auth.valid()
+            && self
+                .remote_end
+                .get()
+                .is_none_or(|end| rx.id().index() < end)
     }
 
     pub fn path(&self) -> &'static str {
@@ -186,7 +197,7 @@ impl Session {
             self.clone(),
             tx,
             rx,
-            permit,
+            Some(permit),
             Some((pair, capacity)),
         ))
     }
@@ -246,7 +257,7 @@ impl RpcStream {
         session: Rc<Session>,
         tx: SendStream,
         rx: RecvStream,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
         outgoing: Option<(Pair, Arc<Semaphore>)>,
     ) -> Self {
         session.streams.set(session.active() + 1);
@@ -254,7 +265,7 @@ impl RpcStream {
             session,
             tx,
             rx,
-            permit: Some(permit),
+            permit,
             finished: false,
             outgoing,
         }
@@ -456,25 +467,43 @@ pub(super) async fn serve(
     let mut reads = FuturesOrdered::new();
     let goaway = session.goaway();
     tokio::pin!(goaway);
+    let mut goaway_active = true;
     loop {
         // Keep one pending accept across completed reads. Cancelling it after
         // accept_bi would reset an already submitted request waiting for space.
+        let waiting_for_capacity = Cell::new(false);
         let accept = async {
             let (tx, rx) = session.conn.accept_bi().await?;
-            let permit = capacity.clone().acquire_owned().await?;
-            Ok::<_, anyhow::Error>((tx, rx, permit))
+            // A stream beyond an announced cutoff must not restart the idle timer.
+            if !session.accepts(&rx) {
+                return Ok(None);
+            }
+            // Count an accepted stream as active even before it gets a permit.
+            let mut stream = RpcStream::new(session.clone(), tx, rx, None, None);
+            waiting_for_capacity.set(true);
+            stream.permit = Some(capacity.clone().acquire_owned().await?);
+            Ok::<_, anyhow::Error>(Some(stream))
         };
         tokio::pin!(accept);
         loop {
             tokio::select! {
                 _ = session.conn.closed() => return,
-                result = &mut goaway, if !session.drained.get() => {
-                    if result.is_err() { return; }
+                result = &mut goaway, if goaway_active => {
+                    goaway_active = false;
+                    if let Err(err) = result {
+                        // Returning from serve would close every in-flight RPC.
+                        // Leave the connection to the pool's idle sweep instead.
+                        session.drain();
+                        metrics::counter!("net.iroh.goaway_failed", 1);
+                        log::debug!("Iroh GOAWAY failed: {err}");
+                    }
                 }
-                accepted = &mut accept, if reads.len() < super::STREAMS as usize => {
-                    let Ok((tx, rx, permit)) = accepted else { return };
-                    if session.auth.valid() && session.remote_end.get().is_none_or(|end| rx.id().index() < end) {
-                        let stream = RpcStream::new(session.clone(), tx, rx, permit, None);
+                accepted = &mut accept, if reads.len() < super::STREAMS as usize
+                    && (goaway_active || waiting_for_capacity.get()) => {
+                    let Ok(stream) = accepted else { return };
+                    let Some(stream) = stream else { break };
+                    // Credentials or the peer's cutoff may have changed while waiting.
+                    if session.accepts(&stream.rx) {
                         reads.push_back(timeout(READ_TIMEOUT, stream.request()));
                     }
                     break;
@@ -638,6 +667,48 @@ mod tests {
         .expect("unverified alias stalled login");
     }
 
+    async fn failed_goaway_preserves_admitted_call(
+        from: &Rc<Session>,
+        to: &Rc<Session>,
+        pair: Pair,
+    ) {
+        let state = State::new(to.auth.local.ids.iter().copied(), Default::default());
+        let reads = Arc::new(Semaphore::new(0));
+        let writes = Arc::new(Semaphore::new(1));
+        let worker = tokio::task::spawn_local(serve(
+            to.clone(),
+            state.clone(),
+            state.book.clone(),
+            reads.clone(),
+        ));
+        futures::join!(
+            unknown_service_returns_bad_request(from, &writes, pair),
+            async {
+                // Hold the only request between QUIC admission and frame allocation.
+                while to.active() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                // A truncated header exercises the control failure path without
+                // waiting ten seconds for the equivalent missing-header timeout.
+                let mut control = from.conn.open_uni().await.unwrap();
+                control.write_all(&[1]).await.unwrap();
+                control.finish().unwrap();
+                while !to.draining.get() {
+                    assert!(!worker.is_finished());
+                    tokio::task::yield_now().await;
+                }
+                assert!(!to.drained.get());
+                assert!(!to.can_close(Instant::now() + 3 * READ_TIMEOUT));
+                reads.add_permits(1);
+            }
+        );
+        assert_eq!(to.active(), 0);
+        let idle = to.idle_since.get();
+        assert!(!to.can_close(idle + READ_TIMEOUT));
+        assert!(to.can_close(idle + 2 * READ_TIMEOUT));
+        worker.abort();
+    }
+
     #[actix_web::test]
     async fn cached_hello_supplements_aliases_then_reuses_and_renews_them() {
         timeout(Duration::from_secs(15), async {
@@ -694,7 +765,7 @@ mod tests {
                 assert!(Rc::ptr_eq(&session, &selected));
                 assert!(Rc::ptr_eq(&pool.get((target, caller)).unwrap(), &session));
                 sessions.push(session);
-                connections.push(dial);
+                connections.push(Session::new(dial, left, true));
             }
             assert!(sessions[0].draining.get());
             assert!(sessions[0].conn.close_reason().is_none());
@@ -706,6 +777,8 @@ mod tests {
                 &pool.get((target, caller)).unwrap(),
                 &sessions[2]
             ));
+            failed_goaway_preserves_admitted_call(&connections[2], &sessions[2], (caller, target))
+                .await;
             pool.close_all();
             drop(connections);
             futures::join!(client.close(), server.close());

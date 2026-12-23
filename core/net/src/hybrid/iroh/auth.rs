@@ -204,7 +204,7 @@ pub(super) async fn authenticate(
             send(&mut tx, DELEGATIONS, &local.proofs(&known)).await?;
             let (kind, bytes) = receive(&mut rx).await?.context("missing ready")?;
             ensure!(kind == READY, "expected ready");
-            let (party, ids) = check_ready(&bytes, local, published, target)?;
+            let (party, ids) = check_ready(&bytes, local, verified, target)?;
             ensure!(
                 ids.len() == local.party.ids.len(),
                 "unconfirmed local identities"
