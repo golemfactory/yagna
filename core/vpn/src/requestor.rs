@@ -266,12 +266,6 @@ impl VpnWebSocket {
         })
         .into_actor(self)
         .map(move |result, this, ctx| {
-            // The packet waited for room in the stack, not for the client.
-            // Open: while it waits, this websocket handles nothing else: it sends
-            // and answers no pings, and passes no data from the VM to the client.
-            // If the VM in turn waits for that data to be read before it reads
-            // more, neither side moves on. Before, writes were queued without bound.
-            this.heartbeat = Instant::now();
             if result.is_err() {
                 log::error!("VPN WebSocket: VPN {} no longer exists", this.network_id);
                 let _ = ctx.address().do_send(Shutdown {});

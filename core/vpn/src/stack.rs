@@ -266,7 +266,8 @@ impl Stack {
     /// Inject send data into the stack: resolves once all of it is in the
     /// connection's send buffer. The connections to one provider share the
     /// send budget, so a connection over its share waits for its ACKs.
-    /// One write at a time per connection: the socket wakes a single task.
+    /// One write at a time per connection (the VPN keeps a writer for each):
+    /// the socket wakes a single task.
     pub fn send(&self, data: Vec<u8>, connection: Connection) -> impl Future<Output = Result<()>> {
         let stack = self.clone();
         let mut sent = 0;

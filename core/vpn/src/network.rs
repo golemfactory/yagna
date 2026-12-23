@@ -6,7 +6,7 @@ use std::time::Duration;
 use actix::prelude::*;
 use futures::channel::oneshot::Canceled;
 use futures::channel::{mpsc, oneshot};
-use futures::{future, future::BoxFuture, Future, FutureExt, SinkExt, StreamExt, TryFutureExt};
+use futures::{future, future::BoxFuture, Future, FutureExt, SinkExt, StreamExt};
 use smoltcp::iface::Route;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -437,12 +437,34 @@ impl Handler<ConnectTcp> for Vpn {
                             });
                         });
 
+                let (egress_tx, egress_rx) = mpsc::unbounded();
+                let writer =
+                    vpn_egress_writer(this.stack_network.clone(), stack_connection, egress_rx)
+                        .into_actor(this)
+                        .map(move |result, this, ctx| {
+                            if let Err(e) = result {
+                                log::warn!(
+                                    "[vpn: {}] error while sending egress Packet to stack at remote: {} err: {}",
+                                    stack_connection.meta.remote,
+                                    this.vpn.id(),
+                                    e
+                                );
+
+                                ctx.address().do_send(DisconnectTcp {
+                                    desc: stack_connection.meta,
+                                    reason: DisconnectReason::ConnectionError,
+                                });
+                            }
+                        });
+
                 this.connections_tcp.insert(
                     stack_connection.meta,
                     InternalTcpConnection {
                         stack_connection,
                         ingress_tx: tx,
+                        egress_tx,
                         reader: ctx.spawn(reader),
+                        writer: ctx.spawn(writer),
                     },
                 );
 
@@ -502,6 +524,7 @@ impl Handler<DisconnectTcp> for Vpn {
 
                 connection.ingress_tx.close_channel();
                 ctx.cancel_future(connection.reader);
+                ctx.cancel_future(connection.writer);
 
                 self.stack_network.disconnect(connection.stack_connection);
 
@@ -547,46 +570,19 @@ impl Handler<Packet> for Vpn {
     type Result = ActorResponse<Self, Result<()>>;
 
     fn handle(&mut self, pkt: Packet, _: &mut Self::Context) -> Self::Result {
-        match self.connections_tcp.get(&pkt.meta).cloned() {
+        match self.connections_tcp.get(&pkt.meta) {
             Some(connection) => {
-                // packet tracing is also done when the packet data is no longer available,
-                // so we have to make a temporary copy. This incurs no runtime overhead on builds
-                // without the feature packet-trace-enable.
-                #[cfg(feature = "packet-trace-enable")]
-                let data_trace = pkt.data.clone();
+                ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::1", { &pkt.data });
 
-                ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::1", { &data_trace });
-
-                let fut = self
-                    .stack_network
-                    .send(pkt.data, connection.stack_connection)
-                    .map(move |res| {
-                        ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::2", {
-                            &data_trace
-                        });
-                        res
-                    })
-                    .map_err(|e| Error::Other(e.to_string()));
-
-                // Replied to once the data is in the socket's send buffer. The sender
-                // (`VpnWebSocket::forward`) waits for the reply before the next packet,
-                // so the stack has one write at a time per connection, in order.
-                ActorResponse::r#async(fut.into_actor(self).map(move |result, this, ctx| {
-                    if let Err(e) = &result {
-                        log::warn!(
-                            "[vpn: {}] error while sending egress Packet to stack at remote: {} err: {}",
-                            connection.stack_connection.meta.remote,
-                            this.vpn.id(),
-                            e
-                        );
-
-                        ctx.address().do_send(DisconnectTcp {
-                            desc: connection.stack_connection.meta,
-                            reason: DisconnectReason::ConnectionError,
-                        });
-                    }
-                    result
-                }))
+                // Replied to at once: the websocket that sent the packet must not
+                // wait for room in the stack, or it would pass nothing on to its
+                // client meanwhile. The connection's writer sends the packets in order.
+                ActorResponse::reply(
+                    connection
+                        .egress_tx
+                        .unbounded_send(pkt.data)
+                        .map_err(|e| Error::Other(e.to_string())),
+                )
             }
             None => ActorResponse::reply(Err(Error::ConnectionError(format!(
                 "no connection to remote: {:?}",
@@ -748,7 +744,11 @@ impl Handler<Shutdown> for Vpn {
 struct InternalTcpConnection {
     pub stack_connection: stack::Connection,
     pub ingress_tx: mpsc::Sender<Vec<u8>>,
+    /// Packets from the websocket wait here for room in the stack.
+    /// Without a limit, as they waited in ya-relay-stack before.
+    pub egress_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub reader: SpawnHandle,
+    pub writer: SpawnHandle,
 }
 
 #[derive(Debug, Clone)]
@@ -772,6 +772,27 @@ async fn vpn_ingress_handler(
         }
     }
     DisconnectReason::SocketClosed
+}
+
+/// Sends the packets of a connection's websocket to the stack, one at a time:
+/// the next one starts when the one before is in the socket's send buffer.
+async fn vpn_egress_writer(
+    stack: Stack,
+    connection: stack::Connection,
+    mut egress_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Result<()> {
+    while let Some(data) = egress_rx.next().await {
+        // packet tracing is also done when the packet data is no longer available,
+        // so we have to make a temporary copy. This incurs no runtime overhead on builds
+        // without the feature packet-trace-enable.
+        #[cfg(feature = "packet-trace-enable")]
+        let data_trace = data.clone();
+
+        stack.send(data, connection).await?;
+
+        ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::2", { &data_trace });
+    }
+    Ok(())
 }
 
 async fn vpn_egress_handler(rx: EgressReceiver, addr: Addr<Vpn>, vpn_id: String) {
