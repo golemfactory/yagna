@@ -1,6 +1,7 @@
 //! Relay-only Iroh transport. Discovery hints are never an identity proof.
 
 mod auth;
+mod delegation;
 mod pool;
 mod rpc;
 mod runtime;

@@ -1,54 +1,44 @@
-//! Bind both Golem identities to this TLS session before any GSB dispatch.
+//! Negotiate the identity sets for both directions on the first QUIC stream.
+use std::collections::HashSet;
 use std::convert::TryInto;
 
-use ::iroh::{
-    endpoint::{Connection, RecvStream, SendStream},
-    EndpointId,
-};
+use ::iroh::endpoint::{Connection, RecvStream, SendStream};
 use anyhow::{ensure, Context, Result};
-use ethsign::Signature;
-use rand::{rngs::OsRng, RngCore};
-use sha2::{Digest, Sha256};
 use ya_core_model::NodeId;
-use ya_relay_client::crypto::CryptoProvider;
 
-pub(super) const ALPN: &[u8] = b"golem/gsb/1";
-const DOMAIN: &[u8] = b"golem/iroh/gsb/auth/v1\0";
+use super::delegation::{now, History, Local, Party, Stamp, MAX_PARTY, MAX_PROOFS};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Party {
-    pub default: NodeId,
-    pub acting: NodeId,
-}
-
-impl Party {
-    fn ids(self) -> impl Iterator<Item = NodeId> {
-        std::iter::once(self.default).chain((self.acting != self.default).then_some(self.acting))
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Self {
-        Self {
-            default: NodeId::from(&bytes[..20]),
-            acting: NodeId::from(&bytes[20..40]),
-        }
-    }
-}
+pub(super) const ALPN: &[u8] = b"golem/gsb/2";
+const HELLO: u8 = 1;
+const AUTHORIZE: u8 = 2;
+const DELEGATIONS: u8 = 3;
+const READY: u8 = 4;
+const MAX_READY: usize = 10 + MAX_PARTY * 20 + MAX_PROOFS;
 
 pub(super) struct Authenticated {
     pub local: Party,
     pub remote: Party,
-    pub control: (SendStream, RecvStream),
+    history: History,
 }
 
-fn nonce() -> Result<[u8; 32]> {
-    let mut nonce = [0; 32];
-    OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("no entropy"))?;
-    Ok(nonce)
+impl Authenticated {
+    pub fn valid(&self) -> bool {
+        let at = now();
+        let stamp = self.remote.stamp;
+        self.local.stamp.valid(at) && self.history.known(stamp, stamp.default, at)
+    }
+
+    pub fn allows(&self, local: NodeId, remote: NodeId) -> bool {
+        let at = now();
+        self.local.stamp.valid(at)
+            && self.local.ids.contains(&local)
+            && self.remote.ids.contains(&remote)
+            && self.history.known(self.remote.stamp, remote, at)
+    }
 }
 
 async fn send(stream: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
+    ensure!(data.len() <= MAX_READY, "oversized authentication frame");
     let mut frame = vec![kind];
     frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
     frame.extend_from_slice(data);
@@ -56,225 +46,183 @@ async fn send(stream: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn receive(stream: &mut RecvStream, kind: u8, size: usize) -> Result<Vec<u8>> {
+async fn receive(stream: &mut RecvStream) -> Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0; 3];
-    stream.read_exact(&mut header).await?;
-    ensure!(
-        header == [kind, 0, size as u8] && size <= 130,
-        "invalid authentication frame"
-    );
+    if stream.read(&mut header[..1]).await?.is_none() {
+        return Ok(None);
+    }
+    stream.read_exact(&mut header[1..]).await?;
+    let size = u16::from_be_bytes([header[1], header[2]]) as usize;
+    let valid = match header[0] {
+        HELLO | AUTHORIZE => size == 0,
+        DELEGATIONS => (1..=MAX_PROOFS).contains(&size),
+        READY => (1..=MAX_READY).contains(&size),
+        _ => false,
+    };
+    ensure!(valid, "invalid authentication frame");
     let mut buf = vec![0; size];
-    stream.read_exact(&mut buf).await?;
-    Ok(buf)
+    if size != 0 {
+        stream.read_exact(&mut buf).await?;
+    }
+    Ok(Some((header[0], buf)))
 }
 
-struct Transcript {
-    base: Sha256,
+// The echo tells the caller which of its own credentials are missing. It
+// never authorizes the sender. Only the signed tail can do that.
+fn ready(local: &Local, peer: &Party) -> Vec<u8> {
+    let mut out = peer.stamp.issued.to_be_bytes().to_vec();
+    out.extend_from_slice(&(peer.ids.len() as u16).to_be_bytes());
+    for id in &peer.ids {
+        out.extend_from_slice(&id.into_array());
+    }
+    out.extend(local.proofs(&[]));
+    out
 }
 
-impl Transcript {
-    fn new(
-        binding: [u8; 32],
-        endpoints: [EndpointId; 2],
-        nonces: [&[u8]; 2],
-        parties: [Party; 2],
-    ) -> Self {
-        let mut base = Sha256::new();
-        base.update(DOMAIN);
-        base.update([ALPN.len() as u8]);
-        base.update(ALPN);
-        base.update(binding);
-        for id in endpoints {
-            base.update(id.as_bytes());
+fn check_ready(
+    data: &[u8],
+    local: &Local,
+    published: Stamp,
+    target: NodeId,
+) -> Result<(Party, Vec<NodeId>)> {
+    ensure!(data.len() >= 10, "truncated ready");
+    let issued = u64::from_be_bytes(data[..8].try_into()?);
+    let count = u16::from_be_bytes(data[8..10].try_into()?) as usize;
+    ensure!(
+        (1..=MAX_PARTY).contains(&count) && data.len() >= 10 + count * 20,
+        "invalid alias count"
+    );
+    let (echo, signed) = data[10..].split_at(count * 20);
+    let remote = Party::verify(published.endpoint, signed, now())?;
+    ensure!(
+        remote.stamp.default == published.default
+            && remote.stamp.issued >= published.issued
+            && remote.ids.contains(&target),
+        "unexpected peer or target"
+    );
+    let mut known = Vec::new();
+    if issued == local.party.stamp.issued {
+        let mut seen = HashSet::new();
+        for entry in echo.chunks_exact(20) {
+            let id = NodeId::from(entry);
+            ensure!(
+                local.party.ids.contains(&id) && seen.insert(id),
+                "unexpected alias in ready"
+            );
+            known.push(id);
         }
-        for n in nonces {
-            base.update(n);
-        }
-        for p in parties {
-            base.update(p.default.into_array());
-            base.update(p.acting.into_array());
-        }
-        Self { base }
-    }
-
-    fn digest(&self, role: u8, id: NodeId) -> [u8; 32] {
-        self.base
-            .clone()
-            .chain_update([role])
-            .chain_update(id.into_array())
-            .finalize()
-            .into()
-    }
-
-    async fn prove(&self, crypto: &impl CryptoProvider, role: u8, party: Party) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        for id in party.ids() {
-            let key = crypto.get(id).await?;
-            let proof = key.sign(&self.digest(role, id)).await?;
-            out.push(proof.v);
-            out.extend_from_slice(&proof.r);
-            out.extend_from_slice(&proof.s);
-        }
-        Ok(out)
-    }
-
-    fn verify(&self, role: u8, party: Party, data: &[u8]) -> Result<()> {
         ensure!(
-            data.len() == 65 * party.ids().count(),
-            "invalid proof count"
+            known.first() == Some(&local.party.stamp.default),
+            "wrong default in ready"
         );
-        for (id, proof) in party.ids().zip(data.chunks_exact(65)) {
-            let sig = Signature {
-                v: proof[0],
-                r: proof[1..33].try_into()?,
-                s: proof[33..].try_into()?,
-            };
-            let key = sig
-                .recover(&self.digest(role, id))
-                .map_err(|_| anyhow::anyhow!("bad proof"))?;
-            ensure!(*key.address() == id.into_array(), "unexpected signer");
-        }
-        Ok(())
+    } else {
+        ensure!(
+            issued < local.party.stamp.issued,
+            "newer local delegation already known"
+        );
     }
+    Ok((remote, known))
 }
 
 pub(super) async fn authenticate(
     connection: &Connection,
-    endpoint: EndpointId,
-    crypto: &impl CryptoProvider,
-    outgoing: Option<(NodeId, NodeId)>,
+    local: &Local,
+    history: &History,
+    outgoing: Option<(NodeId, NodeId, Stamp)>,
     allowed: impl Fn(NodeId) -> bool,
     admit_inbound: impl FnOnce(NodeId) -> Result<()>,
 ) -> Result<Authenticated> {
     let peer = connection.remote_id();
+    let live = || local.party.stamp.valid(now()) && local.party.ids.iter().copied().all(&allowed);
     ensure!(
-        peer != endpoint && connection.alpn() == ALPN,
-        "invalid endpoint or protocol"
+        peer != local.party.stamp.endpoint && connection.alpn() == ALPN && live(),
+        "invalid endpoint, protocol or generation"
     );
-    let mut binding = [0; 32];
-    connection
-        .export_keying_material(&mut binding, b"EXPORTER-Channel-Binding", b"")
-        .ok()
-        .context("TLS exporter unavailable")?;
-    let default = crypto.default_id().await?;
-    ensure!(allowed(default), "locked default identity");
-    let fresh = nonce()?;
-    if let Some((caller, target)) = outgoing {
-        ensure!(allowed(caller), "locked caller");
-        let (mut tx, mut rx) = connection.open_bi().await?;
-        let local = Party {
-            default,
-            acting: caller,
-        };
-        let mut hello = fresh.to_vec();
-        for id in [default, caller, target] {
-            hello.extend_from_slice(&id.into_array());
-        }
-        send(&mut tx, 1, &hello).await?;
-        let answer = receive(&mut rx, 2, 52).await?;
-        let remote = Party {
-            default: NodeId::from(&answer[32..]),
-            acting: target,
-        };
-        let transcript = Transcript::new(
-            binding,
-            [endpoint, peer],
-            [&fresh, &answer[..32]],
-            [local, remote],
+    let remote = if let Some((caller, target, published)) = outgoing {
+        // Discovery authenticated the acceptor's default before we disclose aliases.
+        ensure!(
+            published.endpoint == peer
+                && history.known(published, published.default, now())
+                && local.party.ids.contains(&caller),
+            "unverified destination or caller"
         );
-        let proof = transcript.prove(crypto, 1, local).await?;
-        ensure!(allowed(default) && allowed(caller), "identity changed");
-        send(&mut tx, 3, &proof).await?;
-        let proofs = receive(&mut rx, 4, remote.ids().count() * 65).await?;
-        transcript.verify(2, remote, &proofs)?;
-        ensure!(allowed(default) && allowed(caller), "identity changed");
+        let (mut tx, mut rx) = connection.open_bi().await?;
+        send(&mut tx, HELLO, &[]).await?;
+        let (kind, bytes) = receive(&mut rx).await?.context("missing response")?;
+        let (mut remote, known) = match kind {
+            AUTHORIZE => (None, Vec::new()),
+            READY => {
+                let (party, ids) = check_ready(&bytes, local, published, target)?;
+                (Some(party), ids)
+            }
+            _ => anyhow::bail!("unexpected hello response"),
+        };
+        if known.len() != local.party.ids.len() {
+            ensure!(
+                live() && history.known(published, published.default, now()),
+                "changed identity"
+            );
+            send(&mut tx, DELEGATIONS, &local.proofs(&known)).await?;
+            let (kind, bytes) = receive(&mut rx).await?.context("missing ready")?;
+            ensure!(kind == READY, "expected ready");
+            let (party, ids) = check_ready(&bytes, local, published, target)?;
+            ensure!(
+                ids.len() == local.party.ids.len(),
+                "unconfirmed local identities"
+            );
+            remote = Some(party);
+        }
+        let remote = history.remember(remote.context("missing peer proofs")?, now())?;
+        ensure!(live(), "identity changed");
+        // FIN ends negotiation. No additional application round trip for a known peer.
+        tx.finish()?;
         connection.set_max_concurrent_bi_streams(super::STREAMS.into());
-        send(&mut tx, 5, &[]).await?;
-        Ok(Authenticated {
-            local,
-            remote,
-            control: (tx, rx),
-        })
+        remote
     } else {
         let (mut tx, mut rx) = connection.accept_bi().await?;
-        let hello = receive(&mut rx, 1, 92).await?;
-        let remote = Party::from_bytes(&hello[32..72]);
-        let target = NodeId::from(&hello[72..]);
-        ensure!(allowed(target), "unknown or locked target");
-        let local = Party {
-            default,
-            acting: target,
-        };
-        let mut challenge = fresh.to_vec();
-        challenge.extend_from_slice(&default.into_array());
-        send(&mut tx, 2, &challenge).await?;
-        let transcript = Transcript::new(
-            binding,
-            [peer, endpoint],
-            [&hello[..32], &fresh],
-            [remote, local],
+        ensure!(
+            matches!(receive(&mut rx).await?, Some((HELLO, _))),
+            "expected hello"
         );
-        let proofs = receive(&mut rx, 3, remote.ids().count() * 65).await?;
-        transcript.verify(1, remote, &proofs)?;
-        admit_inbound(remote.default)?;
-        ensure!(allowed(default) && allowed(target), "identity changed");
-        let proof = transcript.prove(crypto, 2, local).await?;
-        ensure!(allowed(default) && allowed(target), "identity changed");
-        send(&mut tx, 4, &proof).await?;
-        receive(&mut rx, 5, 0).await?;
-        connection.set_max_concurrent_bi_streams((super::STREAMS + 1).into());
-        Ok(Authenticated {
-            local,
-            remote,
-            control: (tx, rx),
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn proofs_bind_alias_channel_endpoints_and_role() {
-        let signers = [
-            ethsign::SecretKey::from_raw(&[1; 32]).unwrap(),
-            ethsign::SecretKey::from_raw(&[2; 32]).unwrap(),
-        ];
-        let [default, acting] = signers
-            .each_ref()
-            .map(|k| NodeId::from(*k.public().address()));
-        let peer = Party { default, acting };
-        let other = Party {
-            default,
-            acting: default,
+        let cached = history.current(peer, now());
+        let known = cached.is_some();
+        let mut remote = if let Some(party) = cached {
+            party
+        } else {
+            send(&mut tx, AUTHORIZE, &[]).await?;
+            let (kind, bytes) = receive(&mut rx).await?.context("missing delegations")?;
+            ensure!(kind == DELEGATIONS, "expected delegations");
+            Party::verify(peer, &bytes, now())?
         };
-        let endpoints = [1, 2].map(|b| ::iroh::SecretKey::from_bytes(&[b; 32]).public());
-        let build =
-            |binding, eps| Transcript::new(binding, eps, [&[3; 32], &[4; 32]], [peer, other]);
-        let t = build([0; 32], endpoints);
-        let mut proofs = Vec::new();
-        for (id, key) in peer.ids().zip(signers.iter()) {
-            let sig = key.sign(&t.digest(1, id)).unwrap();
-            proofs.push(sig.v);
-            proofs.extend(sig.r);
-            proofs.extend(sig.s);
+        ensure!(live(), "identity changed");
+        admit_inbound(remote.stamp.default)?;
+        remote = history.remember(remote, now())?;
+        connection.set_max_concurrent_bi_streams(super::STREAMS.into());
+        send(&mut tx, READY, &ready(local, &remote)).await?;
+        // A known client can supplement or renew its credentials exactly once.
+        if let Some((kind, bytes)) = receive(&mut rx).await? {
+            ensure!(known && kind == DELEGATIONS && live(), "unexpected update");
+            let extra = Party::verify(peer, &bytes, now())?;
+            ensure!(
+                extra.stamp.default == remote.stamp.default,
+                "changed default"
+            );
+            remote = history.remember(extra, now())?;
+            send(&mut tx, READY, &ready(local, &remote)).await?;
+            ensure!(
+                receive(&mut rx).await?.is_none(),
+                "trailing authentication data"
+            );
         }
-        t.verify(1, peer, &proofs).unwrap();
-        assert!(t.verify(2, peer, &proofs).is_err());
-        assert!(t.verify(1, peer, &proofs[..65]).is_err());
-        assert!(t
-            .verify(
-                1,
-                Party {
-                    default: acting,
-                    acting: default
-                },
-                &proofs
-            )
-            .is_err());
-        assert!(build([1; 32], endpoints).verify(1, peer, &proofs).is_err());
-        assert!(build([0; 32], [endpoints[1], endpoints[0]])
-            .verify(1, peer, &proofs)
-            .is_err());
-    }
+        // The dialler can stop reading as soon as its final Ready arrives.
+        let _ = tx.finish();
+        remote
+    };
+    let auth = Authenticated {
+        local: local.party.clone(),
+        remote,
+        history: history.clone(),
+    };
+    ensure!(live() && auth.valid(), "identity changed");
+    Ok(auth)
 }

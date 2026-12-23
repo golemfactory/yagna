@@ -10,7 +10,7 @@ use ::iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, Watcher,
 };
 use anyhow::{ensure, Result};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use ya_core_model::{
@@ -18,12 +18,13 @@ use ya_core_model::{
     net::local::{IrohSession, IrohStatus, PeerTicket},
     NodeId,
 };
-use ya_relay_client::{model::IROH_TICKET_V1, Client};
+use ya_relay_client::Client;
 use ya_service_bus::{typed, RpcEndpoint};
 
 use super::super::{crypto::IdentityCryptoProvider, service::State, transport::RouteBook};
 use super::{
     auth,
+    delegation::{now, Local, Stamp},
     pool::{Budget, Pair, Pool, Settings},
     rpc::{self, Session},
     tickets, RelayDiscovery, LOOKUP_TIMEOUT,
@@ -52,6 +53,7 @@ struct Inner {
     retry: Cell<Option<Instant>>,
     endpoint: RefCell<Option<Endpoint>>,
     ids: RefCell<HashSet<NodeId>>,
+    local: RefCell<Option<Rc<Local>>>,
     generation: Cell<u64>,
     changed: watch::Sender<u64>,
     stopped: Cell<bool>,
@@ -61,6 +63,7 @@ struct Inner {
     failed: RefCell<HashMap<NodeId, DialFailure>>,
     disconnected: RefCell<HashMap<NodeId, Instant>>,
     pending: RefCell<HashMap<EndpointId, Instant>>,
+    dialing: RefCell<HashMap<EndpointId, Rc<Mutex<()>>>>,
     settings: Settings,
     inbound: Budget,
     outbound: Budget,
@@ -94,6 +97,7 @@ impl Runtime {
             retry: Default::default(),
             endpoint: Default::default(),
             ids: Default::default(),
+            local: Default::default(),
             generation: Cell::new(0),
             changed: watch::channel(0).0,
             stopped: Cell::new(false),
@@ -103,6 +107,7 @@ impl Runtime {
             failed: Default::default(),
             disconnected: Default::default(),
             pending: Default::default(),
+            dialing: Default::default(),
             inbound: Budget::new(settings.inbound),
             outbound: Budget::new(settings.outbound),
             settings,
@@ -139,8 +144,10 @@ impl Runtime {
         let inner = &self.0;
         inner.generation.set(inner.generation.get() + 1);
         inner.lookup.clear();
+        inner.local.take();
         inner.failed.borrow_mut().clear();
         inner.pending.borrow_mut().clear();
+        inner.dialing.borrow_mut().clear();
         inner.ack.take();
         inner.sessions.borrow_mut().close_all();
     }
@@ -256,6 +263,22 @@ impl Runtime {
         Ok(())
     }
 
+    async fn issue(&self, endpoint: EndpointId) -> Result<()> {
+        let ids = self.0.ids.borrow().iter().copied().collect::<Vec<_>>();
+        let generation = self.0.generation.get();
+        let local = timeout(
+            HANDSHAKE,
+            Local::issue(&self.0.crypto, endpoint, &ids, now()),
+        )
+        .await??;
+        ensure!(
+            self.allowed(generation, local.party.stamp.default),
+            "identity changed"
+        );
+        self.0.local.replace(Some(Rc::new(local)));
+        Ok(())
+    }
+
     async fn run(&self) {
         let inner = &self.0;
         let mut pools = inner.relays.0.clone();
@@ -295,6 +318,10 @@ impl Runtime {
                     self.degraded("bind");
                     return;
                 };
+                if self.issue(ep.id()).await.is_err() {
+                    self.degraded("delegation");
+                    return;
+                }
                 inner.endpoint.replace(Some(ep.clone()));
                 {
                     let mut status = inner.status.borrow_mut();
@@ -335,16 +362,13 @@ impl Runtime {
 
     async fn withdraw(&self) {
         self.0.ack.take();
-        let registered = self
-            .0
-            .client
-            .local_alternative_addresses()
-            .iter()
-            .any(|a| a.network == IROH_TICKET_V1);
-        let result = if registered {
+        let current = self.0.client.local_alternative_addresses();
+        let size = current.len();
+        let retained = tickets::update(current, None);
+        let result = if retained.len() != size {
             match timeout(
                 LOOKUP_TIMEOUT,
-                self.0.client.remove_alternative_address(IROH_TICKET_V1),
+                self.0.client.set_alternative_addresses(retained),
             )
             .await
             {
@@ -361,7 +385,7 @@ impl Runtime {
         status.publication = result.into();
     }
 
-    async fn register(&self, addr: &EndpointAddr, bytes: Vec<u8>) -> Duration {
+    async fn register(&self, addr: &EndpointAddr, ticket: Vec<u8>, proof: Vec<u8>) -> Duration {
         let before = self.relay_session().await;
         self.0.ack.take();
         {
@@ -373,7 +397,10 @@ impl Runtime {
         }
         let result = timeout(
             LOOKUP_TIMEOUT,
-            self.0.client.set_alternative_address(IROH_TICKET_V1, bytes),
+            self.0.client.set_alternative_addresses(tickets::update(
+                self.0.client.local_alternative_addresses(),
+                Some((ticket, proof)),
+            )),
         )
         .await;
         let after = self.relay_session().await;
@@ -410,10 +437,30 @@ impl Runtime {
         let mut next = Instant::now();
         let mut last_attempt = None;
         let mut offline = Instant::now();
+        let mut maintenance = Instant::now();
         loop {
+            if Instant::now() >= maintenance {
+                self.0.lookup.history.expire(now());
+                let renew = self
+                    .0
+                    .local
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|l| l.renew(now()));
+                if renew && self.issue(ep.id()).await.is_err() {
+                    metrics::counter!("net.iroh.delegation_renewal_failed", 1);
+                }
+                maintenance = Instant::now() + Duration::from_secs(60);
+            }
+            let Some(local) = self.0.local.borrow().clone() else {
+                return;
+            };
+            if !local.party.stamp.valid(now()) {
+                return;
+            }
             let addr = watcher.get();
             let desired = tickets::approved(&addr, map)
-                .and_then(|a| tickets::publication(&a, map).map(|b| (a, b)));
+                .and_then(|a| tickets::publication(&a, map).map(|b| (a, b, local.publication())));
             let current = self.relay_session().await;
             let lost = self
                 .0
@@ -426,7 +473,7 @@ impl Runtime {
                 next = Instant::now();
             }
             if desired != previous || Instant::now() >= next {
-                if let Some((addr, bytes)) = &desired {
+                if let Some((addr, bytes, proof)) = &desired {
                     if let Some(at) = last_attempt {
                         tokio::time::sleep_until(at).await;
                         if watcher.update() {
@@ -434,7 +481,7 @@ impl Runtime {
                         }
                     }
                     last_attempt = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-                    next = Instant::now() + self.register(addr, bytes.clone()).await;
+                    next = Instant::now() + self.register(addr, bytes.clone(), proof.clone()).await;
                     self.0
                         .retry
                         .set(self.0.ack.borrow().is_none().then_some(next));
@@ -535,7 +582,7 @@ impl Runtime {
                         .await
                 };
                 if matches!(timeout(HANDSHAKE, accept).await, Ok(Ok(_))) {
-                    // A second authenticated acting pair can use this endpoint immediately.
+                    // A successful handshake needs no rejection cooldown.
                     let mut pending = this.0.pending.borrow_mut();
                     if pending.get(&endpoint_id) == Some(&start) {
                         pending.remove(&endpoint_id);
@@ -553,14 +600,21 @@ impl Runtime {
         id: EndpointId,
         generation: u64,
         start: Instant,
-        outgoing: Option<Pair>,
+        outgoing: Option<(NodeId, NodeId, Stamp)>,
         slot: OwnedSemaphorePermit,
     ) -> Result<Rc<Session>> {
+        let local = self
+            .0
+            .local
+            .borrow()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no local delegations"))?;
+        ensure!(local.party.stamp.endpoint == id, "endpoint changed");
         let mut lease = None;
         let verified = auth::authenticate(
             &conn,
-            id,
-            &self.0.crypto,
+            &local,
+            &self.0.lookup.history,
             outgoing,
             |node| self.allowed(generation, node),
             |default| {
@@ -577,25 +631,26 @@ impl Runtime {
             },
         )
         .await?;
-        let auth::Authenticated {
-            local,
-            remote,
-            control,
-        } = verified;
         ensure!(
-            self.allowed(generation, local.acting) && self.allowed(generation, local.default),
-            "identity changed"
-        );
-        ensure!(
-            !self.disconnected(remote.acting, start) && !self.disconnected(remote.default, start),
+            verified
+                .remote
+                .ids
+                .iter()
+                .all(|id| !self.disconnected(*id, start)),
             "disconnected"
         );
-        let key = (local.acting, remote.acting);
+        let key = (verified.local.stamp.default, verified.remote.stamp.default);
         let initiated = outgoing.is_some();
-        let new = Session::new(conn, local, remote, initiated);
+        let new = Session::new(conn, verified, initiated);
         if let Some(old) = self.session(key) {
             let prefer_new = old.initiated != initiated && initiated == (id < new.conn.remote_id());
-            if !prefer_new {
+            let covers = new
+                .auth
+                .remote
+                .ids
+                .iter()
+                .all(|peer| old.auth.allows(key.0, *peer));
+            if !prefer_new && covers {
                 new.conn.close(0u32.into(), b"duplicate");
                 return Ok(old);
             }
@@ -608,12 +663,13 @@ impl Runtime {
         let this = self.clone();
         let session = new.clone();
         tokio::task::spawn_local(async move {
-            let (_tx, mut rx) = control;
-            let mut extra = [0; 1];
-            tokio::select! {
-                _=rx.read(&mut extra)=>{},
-                _=rpc::serve(session.clone(),this.0.state.clone(),this.0.book.clone(),this.0.reads.clone())=>{},
-            }
+            rpc::serve(
+                session.clone(),
+                this.0.state.clone(),
+                this.0.book.clone(),
+                this.0.reads.clone(),
+            )
+            .await;
             session.conn.close(0u32.into(), b"session ended");
             this.0
                 .sessions
@@ -634,8 +690,7 @@ impl Runtime {
         if let Some(existing) = self.session(key) {
             return Ok(existing);
         }
-        let slot = self.0.outbound.reserve()?;
-        let addr = self
+        let (addr, published) = self
             .0
             .lookup
             .lookup(&self.0.client, &self.0.relays, key.1)
@@ -650,6 +705,21 @@ impl Runtime {
             return Err("invalid-target");
         }
         let id = addr.id;
+        // Different destination aliases have different GSB queues. Serialize
+        // their first dial after discovery reveals a common endpoint.
+        let gate = {
+            let mut dialing = self.0.dialing.borrow_mut();
+            dialing.retain(|_, gate| Rc::strong_count(gate) > 1);
+            dialing.entry(id).or_default().clone()
+        };
+        let _turn = gate.lock().await;
+        if !self.allowed(generation, key.0) || self.disconnected(key.1, start) {
+            return Err("invalid-target");
+        }
+        if let Some(session) = self.session(key) {
+            return Ok(session);
+        }
+        let slot = self.0.outbound.reserve()?;
         let conn = ep
             .connect(addr, auth::ALPN)
             .await
@@ -657,9 +727,16 @@ impl Runtime {
         if conn.remote_id() != id {
             return Err("endpoint-mismatch");
         }
-        self.establish(conn, ep.id(), generation, start, Some(key), slot)
-            .await
-            .map_err(|_| "auth-failed")
+        self.establish(
+            conn,
+            ep.id(),
+            generation,
+            start,
+            Some((key.0, key.1, published)),
+            slot,
+        )
+        .await
+        .map_err(|_| "auth-failed")
     }
 
     pub async fn prepare(
@@ -738,7 +815,12 @@ impl Runtime {
                 .acquire_owned()
                 .await
                 .map_err(|_| "stream-limit")?;
-            Some(session.open(permit).await.map_err(|_| "stream-closed")?)
+            Some(
+                session
+                    .open(key, permit)
+                    .await
+                    .map_err(|_| "stream-closed")?,
+            )
         } else {
             None
         };

@@ -72,9 +72,9 @@ This test does not exercise publication on a live ya-relay server.
    alongside the existing UDP endpoints and prefer authenticated Iroh for
    `Reliable` calls. Keep ya-relay connected for discovery, compatibility
    and fallback. Keep GSB addresses, packets and errors stable.
-2. Authenticate both Golem identities on each completed QUIC connection. Bind
-   the proofs to the TLS session, both Iroh endpoints and the exact caller
-   and destination. Prove only the aliases needed for that route.
+2. Verify a separate delegation from each unlocked Golem identity to the
+   authenticated Iroh endpoint. Share one connection across all verified
+   aliases. Check the caller and destination on every request.
 3. Share an authenticated QUIC connection in both directions. Open a new
    bidirectional stream for every GSB call. Send all replies on that call's
    stream. Allow fallback only while the request is provably unsent.
@@ -128,9 +128,9 @@ are outside the delivery guarantee.
 
 | Threat | Required property |
 | --- | --- |
-| Stale record, substituted endpoint or forwarding a proof between connections | Compare the dialled endpoint with the authenticated Iroh ID. Require fresh connection-bound Golem proofs for the original destination. |
+| Stale record, substituted endpoint or forwarding a proof between connections | Check the ticket and every signed delegation against the authenticated Iroh ID. Reject expired and superseded credentials. |
 | Forged caller, alias, reply or service address | Verify each acting ID separately. Restrict calls to the negotiated route and local public service. Bind pending replies to the selected path. |
-| Cross-protocol signing, role reflection or replay | Use one versioned transcript, locally derived channel binding, explicit roles and fresh nonces. Disable early data. |
+| Cross-protocol signing, role reflection or replay | Use a versioned signing domain and a bounded lifetime. Require possession of the delegated key through TLS. Disable early data. |
 | Downgrade or missing relay support | Preserve the configured relay encryption and identity checks. Never convert a failed Iroh proof into a trusted relay identity. |
 | Unwanted publication or outbound traffic to a local service | Filter tickets and control subsequent path discovery, DNS resolution and actual egress. |
 | Resource exhaustion | Bound unauthenticated work, signatures, active connections, streams, buffered bytes, pending RPCs and cache entries. |
@@ -138,91 +138,86 @@ are outside the delivery guarantee.
 
 ## Mutual authentication
 
-The [signed alternative address](https://github.com/golemfactory/ya-relay/blob/029360c95792d32ad9f70948fbd1a25453c0a40f/docs/alternative-addresses.md)
-lets the client look up a default ID or alias. The lookup returns bytes.
-It gives the application neither a fresh proof from the connected endpoint
-nor a verified list of identities for incoming calls.
+Use ALPN `golem/gsb/2`. Wait for the full TLS handshake and check
+[Connection::remote_id()](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.remote_id).
+Reject a self-connection or a mismatch with the dialled endpoint. Do not
+accept early data. The previous experimental ALPN cannot negotiate this
+protocol. Automatic routing can still use ya-relay before submission.
 
-Use ALPN `golem/gsb/1`. Wait for the full TLS handshake on both sides, check
-the negotiated ALPN and get the peer's [authenticated endpoint ID](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.remote_id).
-The dialler requires the ticket's exact ID. Reject self-connections. Do not
-accept [0-RTT data](https://www.rfc-editor.org/rfc/rfc8446.html#section-8).
+### Endpoint delegations
 
-Reserve the first client-initiated bidirectional stream for authentication
-and connection control. Keep it open for the connection lifetime. The client
-sends the first bytes immediately. Let `C` and `S` denote the QUIC initiator
-and acceptor. Each acting ID can be the default ID. Start with one incoming
-bidirectional stream allowed per peer. S uses that allowance for the control
-stream from C. Refuse any server-initiated stream before authentication.
-
-| Step | Message | Receiver action |
-| --- | --- | --- |
-| 1. C to S | Hello with client nonce, client default, caller and requested target | S checks that it serves the requested target and that the identity is unlocked. |
-| 2. S to C | Challenge with server nonce and server default | C constructs the transcript with the original target and caller from its local request. |
-| 3. C to S | Proofs for the client default and, if distinct, caller | S verifies both before asking its identity service to sign. |
-| 4. S to C | Proofs for the server default and, if distinct, target | C checks both proofs against its original request and opens its incoming RPC stream budget. |
-| 5. C to S | Ready with an empty payload | S opens its incoming RPC stream budget. Either peer can now initiate independent calls on this connection. |
-
-Use a bounded, fixed-format preface. Encode each message as a type byte,
-a big-endian `u16` payload length and exactly the expected fields. Assign
-types 1 through 5 in table order. Generate two independent 32-byte nonces
-with the OS random source. Use raw 32-byte endpoint IDs and raw 20-byte
-Golem IDs. Reject missing, extra, repeated or out-of-order fields and frames.
-An identity equal to its default requires exactly one signature. Never
-dispatch data on the control stream. Gate RPC acceptance on authentication
-state because QUIC does not order data across streams. Abort the connection
-if the control stream fails or a second authentication exchange starts.
-
-Derive the 32-byte `tls-exporter` channel binding locally with
-[`Connection::export_keying_material`](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.export_keying_material),
-label `EXPORTER-Channel-Binding` and empty context per
-[RFC 9266 §2](https://www.rfc-editor.org/rfc/rfc9266.html#section-2).
-Use it only for this single authentication exchange. Fail closed if export
-fails. Reconnect for a new authentication context.
-
-Concatenate the canonical bytes in the order below. Use raw
-identifiers and a single zero byte after the domain string.
+At endpoint startup the [supervisor](../../core/net/src/hybrid/iroh/runtime.rs)
+asks the default Golem key and every other unlocked key to sign separately.
+All signatures in the set use the same issue time. The
+[delegation module](../../core/net/src/hybrid/iroh/delegation.rs) computes
 
 ```text
-T = ASCII("golem/iroh/gsb/auth/v1") || 0x00
-    || u8(len(ALPN)) || ALPN || tls_exporter
-    || C_endpoint || S_endpoint || C_nonce || S_nonce
-    || C_default || C_caller || S_default || S_target
-
-digest = SHA-256(T || role_u8 || signer_id)
-role_u8 = 1 for C, 2 for S
+SHA-256(ASCII("golem/iroh/gsb/delegation/v1") || 0x00
+        || endpoint_id_32 || default_id_20 || signer_id_20 || issued_at_ms_u64be)
 ```
 
-Construct the digest locally. Sign only for the selected local identities
-through `IdentityCryptoProvider::get` and `Crypto::sign`. The
-[identity service](../../core/identity/src/id_key.rs) signs a 32-byte digest.
-Check the 65-byte length before splitting the result into `v || r || s`.
-For each expected signer, recover the secp256k1 public key with `ethsign` and
-compare its derived `NodeId` to that exact ID. Send proofs in default-first
-order. A peer cannot add aliases by listing them. The initiator discloses its
-acting identity to the ticket endpoint during login. Avoid sending any other
-aliases or GSB content during this phase.
+A batch contains the unsigned big-endian Unix timestamp in milliseconds,
+then one or more entries of `signer_id[20] || v[1] || r[32] || s[32]`, default
+first. The timestamp is part of every signed digest. Recover each secp256k1
+public key and compare its Golem address to the claimed signer. Use the
+endpoint from TLS when checking a peer or from the ticket when checking
+a publication. Reject duplicate IDs, partial entries and the entire batch
+on any invalid proof. A node supports up to 128 identities including the
+default. A larger local set disables Iroh until the set fits.
 
-After verification, the [authentication module](../../core/net/src/hybrid/iroh/auth.rs)
-retains the proved default and acting IDs for each party. For
-calls initiated by C, require caller `C_caller` and target `S_target`.
-For calls initiated by S, require caller `S_target` and target `C_caller`.
-Use a separate authenticated connection for a different pair of acting IDs.
-Apply existing public-service checks. Reject mismatched transport prefixes,
-broadcasts and unexpected message directions on each stream. On replies,
-require the original requested identity in the remote proof and the same
-connection generation. Apply these checks even in a non-strict build.
-Never use `find_node` or the published-identity cache to complete an Iroh
-proof. Keep the existing relay authorization path and `encryption-strict`
-semantics intact.
+Delegations expire after 48 hours. Allow at most one minute of clock lead.
+Start renewal after 24 hours, check once a minute and retry failed renewals
+while the old set is valid. Only the supervisor needs access to a signer.
+Local lock and unlock events invalidate sessions, refresh the unlocked set
+and rotate the endpoint key. Suspend Iroh if identity events are unavailable.
 
-On account lock or unlock, advance a local identity generation, invalidate
-affected routes and in-flight handshakes, refresh aliases and reconnect the
-relay as today. Check the generation again after asynchronous signing and
-before dispatch. Close affected sessions on lock. If the event subscription
-fails, suspend Iroh until the identity state is reliable. A remote lock
-cannot be observed instantly. Limit authenticated session lifetime and
-require new proofs on reconnect.
+Remember up to 262144 latest identity bindings in RAM. Reject older issue
+times and conflicting bindings at the same time. Permit reuse of an identical
+binding. A new default delegation invalidates its old alias set. On overflow
+refuse new entries until expired records are removed. A disconnect evicts
+ticket hints and retains this history. A restart loses it. A relay or an
+incoming peer can present a still-valid older delegation until the receiver
+learns about a newer one. A signature alone does not prove freshness.
+Using that delegation also requires control of the corresponding Iroh key.
+
+### First bidirectional stream
+
+The dialler C verifies the [signed alternative address](https://github.com/golemfactory/ya-relay/blob/029360c95792d32ad9f70948fbd1a25453c0a40f/docs/alternative-addresses.md)
+for the requested ID and the default delegation before sending credentials.
+The acceptor S looks up C by its authenticated endpoint ID. An incoming
+peer can supply its credentials directly without a reverse relay lookup.
+
+| Sender | Frame | Action |
+| --- | --- | --- |
+| C | 1 · Hello | Send an empty payload. |
+| S | 2 · Authorize | Request credentials only if S has no current binding for C. The payload is empty. |
+| C | 3 · Delegations | On Authorize, send all unlocked identities with their proofs. S verifies the batch and applies the peer limit. |
+| S | 4 · Ready | Echo C's known issue time, identity count and IDs, then append S's full signed batch. A known C receives this immediately after Hello. |
+| C | 3 · Delegations, optional | If Ready omitted identities, send the default proof and missing proofs. On renewal send the full new batch. |
+| S | 4 · Ready, optional | Verify the single update and confirm the resulting set. |
+
+Frame each message with a type byte and a big-endian `u16` payload length.
+The Ready echo uses a big-endian `u64` timestamp, a big-endian `u16` count
+and 20 bytes per ID, default first. The echo reports what S knows about C.
+It grants no authority. C checks S's signed batch against the published
+default and its requested target. Both parties learn all unlocked aliases
+of the other party. Only the default delegation is public in discovery.
+
+C finishes its send half after a valid Ready confirms its full set. That
+FIN can travel with the first RPC. S waits for FIN before dispatch. End
+the control stream after authentication. A known complete set takes one
+application round trip. A cold or incomplete set takes two.
+
+### Per-call authorization
+
+Either endpoint can send a Reliable call on the same connection. Read
+the caller from `CallRequest.caller` and the target from
+`/net/<target>/<service>`. Check the caller against current remote proofs
+and the target against the unlocked local set. Apply the existing local
+public-service check and bind replies to that stream. A newly superseded
+or expired delegation cannot authorize another request. Let calls already
+dispatched finish. Keep the existing ya-relay authorization path and
+`encryption-strict` semantics.
 
 ## Endpoint and address policy
 
@@ -301,17 +296,18 @@ connection via an Iroh relay still uses QUIC and the same Golem proofs.
    Let the client enforce final limits. Never truncate a ticket or replace
    other networks' entries.
 3. Serialize updates through one worker. Deduplicate encoded bytes, debounce
-   changes and rate-limit updates. Publish with
-   `set_alternative_address(IROH_TICKET_V1, bytes)`.
+   changes and rate-limit updates. Publish the canonical `iroh-ticket.v1`
+   and the 93-byte default batch `iroh-delegation.v1` together with
+   `set_alternative_addresses`. Preserve all unrelated entries.
    Track desired state separately from acknowledgements. A legacy
    `false` suppresses rapid retries. An error can leave the new signed record
    in the client's local state. Retry with backoff and reconcile periodically
    with jitter even when the address is unchanged. This covers a restored
    relay session whose in-memory record was lost. The client handles signing,
    revisions and registration on reconnect.
-4. On loss of all publishable paths, withdraw only the Iroh ticket.
+4. On loss of all publishable paths, withdraw both Iroh entries.
    Keep watching for recovery. On disable or shutdown, stop new Iroh
-   work and serialize `remove_alternative_address(IROH_TICKET_V1)` after
+   work and serialize the updated list after
    pending updates while the signer and relay are available. Drain or
    cancel work and close the endpoint. Shut down the relay client last
    and only when stopping the network. Fit cleanup inside the current
@@ -321,7 +317,7 @@ connection via an Iroh relay still uses QUIC and the same Golem proofs.
 ## Discovery, ordering and delivery
 
 On a new eligible route, reuse a live authenticated connection first.
-Otherwise share one pending `find_alternative_address(target, IROH_TICKET_V1)`
+Otherwise share one pending `find_alternative_addresses(target)`
 lookup per requested ID, including aliases. Bound the cache by size and
 expiry. Cache positive results briefly, negative results for a shorter
 interval and failures with capped exponential backoff and jitter. Invalidate
@@ -350,7 +346,7 @@ can both initiate calls. Stream numbers illustrate QUIC's allocation rules.
 
 ```text
 Stream    Initiator    Request half                 Response half
-0         C            Authentication and control in both directions
+0         C            Authentication, FIN          Ready, FIN
 4         C            CallRequest A, FIN           Part A1, Part A2, Full A, FIN
 8         C            CallRequest B, FIN           Full B, FIN
 1         S            CallRequest C, FIN           Full C, FIN
@@ -360,7 +356,7 @@ Stream    Initiator    Request half                 Response half
 Call B can complete while A is still streaming. Cancelling B resets only
 its stream. No application-level response multiplexer is needed for Iroh.
 
-1. Coalesce concurrent dials for the same pair of acting IDs. Reuse an
+1. Coalesce concurrent dials to the same endpoint across aliases. Reuse an
    authenticated incoming connection for reverse calls. On simultaneous
    dials, prefer the connection initiated by the smaller endpoint ID when
    both are ready. Keep a live route until its streams drain. Never move or
@@ -486,7 +482,7 @@ Use the existing metrics facade. Count route choices, cache outcomes,
 publication results, dial and proof outcomes, fallbacks by reason, rejected
 frames and uncertain deliveries. Record setup latency by phase and end to
 end. Track active sessions, handshakes and queued bytes. Use bounded labels
-only. Keep peer IDs, URLs, tickets, signatures and channel bindings out of
+only. Keep peer IDs, URLs, tickets, signatures and delegations out of
 metrics and diagnostic logs.
 
 ## Validation plan
@@ -499,9 +495,9 @@ component. It describes the evidence to collect before rollout.
 | 1a | Update the ya-relay client and lockfile. Enable Iroh relay selection and local status by default. | Verify the separate VPN stack pin, SRV parsing, map selection, refresh failures and public fallback. |
 | 1b | Add the optional endpoint, key lifecycle, address policy, publisher and metrics. Keep advertisement in controlled tests until the receiver is ready. | Verify disabled mode, bind failure, ticket size boundaries, path selection, change deduplication, withdrawal, relay restart with restored sessions, Yagna restart and key rotation. Inspect actual network traffic for forbidden paths. |
 | 2a | Add bounded discovery, ticket validation and connection pooling. | Test absent, invalid, oversized, stale and disallowed tickets, negative caching, timeouts, concurrent lookups and old relay behavior. |
-| 2b | Check proofs on the control stream before GSB dispatch. | Connect two real endpoints through a test Iroh relay and over controlled direct IP. Check matching exporters, different exporters on reconnect, known transcript vectors, replay rejection, role reversal, wrong endpoint, wrong Golem ID, alias lock and simultaneous dials. |
+| 2b | Check proofs on the control stream before GSB dispatch. | Connect two real endpoints through a test Iroh relay and over controlled direct IP. Check cold and known peers, renewal, expiry, key rotation, forged aliases, wrong endpoint, alias lock and simultaneous dials. |
 | 3a | Extract transport selection, reply paths and common dispatch. Keep the relay path active. | Compare GSB frame bytes, caller validation, errors, pushes and streaming replies against the baseline. Verify strict and compatibility builds. |
-| 3b | Support `golem/gsb/1` for Reliable calls. Open one stream per RPC. | Verify concurrent forward and reverse calls, ordered dispatch, independent completion, cancellation, bounded memory and fallback with real Yagna processes. |
+| 3b | Support `golem/gsb/2` for Reliable calls. Open one stream per RPC. | Verify concurrent forward and reverse calls, ordered dispatch, independent completion, cancellation, bounded memory and fallback with real Yagna processes. |
 | 3c | Add local diagnostics and the [network CLI](iroh-cli.md). | Snapshot existing contracts and test route selection, forced probes, mixed versions and disconnect races. |
 | 3d | Publish automatically and prefer authenticated Iroh. | Test fresh installations with no environment settings, explicit opt-out, legacy peers, relay upgrades and rollback. Verify release builds include support. |
 | 4 | Evaluate Transfer on dedicated per-call streams with separate quotas and priorities. | Measure tail latency, throughput and peak memory under concurrent transfers and short calls. Keep Transfer on ya-relay until both peers explicitly support it. |

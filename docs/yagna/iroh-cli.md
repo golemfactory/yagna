@@ -4,7 +4,7 @@
 
 Use two hybrid daemons built with the transport changes. The default Yagna
 build includes Iroh. The daemon keeps its UDP registration and attempts to
-publish a signed Iroh ticket as an additional address. The ya-relay server
+publish an Iroh ticket and a signed default delegation together. The ya-relay server
 must support signed alternative addresses for discovery. A server that
 does not support them can still carry ordinary GSB traffic.
 
@@ -19,7 +19,8 @@ does not support them can still carry ordinary GSB traffic.
    one entry in `advertisedRelays`. The current daemon uses an Iroh relay
    for QUIC. The older discovery-only build, including `v0.18.3-rc1`,
    reports only `relaySource` and `relayUrls`. That output confirms relay
-   selection alone. Upgrade both the daemon and CLI to test delivery.
+   selection alone. Use daemons with `golem/gsb/2` on both ends. The
+   previous transport prototype uses an incompatible handshake.
 
 2. Set `PEER` to the other node's Golem ID. Look up its signed ticket.
 
@@ -142,9 +143,9 @@ node still fails the ordinary lookup.
 
 | `iroh.status` | Meaning |
 | --- | --- |
-| `usable` | A verified ticket has an allowed path. A ping checks reachability. |
+| `usable` | The ticket has an approved path and a valid default delegation. A ping checks reachability. |
 | `absent` | The peer has no published ticket or the server lacks support. |
-| `rejected` | Ticket decoding, size, canonical encoding or the path check failed. |
+| `rejected` | The ticket or default delegation failed validation, or the delegation is missing. |
 | `unavailable` | The optional lookup could not complete or verify the record. |
 | `disabled` | This daemon has no active Iroh runtime. |
 
@@ -164,7 +165,11 @@ Use `ping` to test reachability.
 ### `net sessions`, `net sockets` and `net list-neighbors`
 
 The human view has a ya-relay table and an Iroh table. One Iroh row
-represents one authenticated connection, even when it carries many RPCs.
+represents one authenticated connection shared by all verified aliases.
+In detailed JSON, `localId` and `nodeId` identify the defaults. The lists
+`localIds` and `remoteIds` include the defaults and aliases. Each unlocked
+identity supplies its own signed delegation. An authenticated peer learns
+the full unlocked set. Use `net routes` to see the IDs used by each call.
 The selected-path RTT differs from a GSB round trip. Iroh byte counters
 cover framed GSB data in each direction and exclude control traffic.
 The extended JSON view uses `sentBytes` and `receivedBytes` from the daemon's

@@ -234,7 +234,11 @@ impl Router {
             if row.decision.transport == "iroh" {
                 row.current_path = sessions
                     .iter()
-                    .find(|s| s.local_id == row.local_id && s.node_id == row.node_id)
+                    .find(|s| {
+                        !s.draining
+                            && s.local_ids.contains(&row.local_id)
+                            && s.remote_ids.contains(&row.node_id)
+                    })
                     .map(|s| s.path.clone());
             } else if row.decision.transport == "ya-relay" && connected.contains(&row.node_id) {
                 row.current_path = Some(self.relay_path(row.node_id).await.into());

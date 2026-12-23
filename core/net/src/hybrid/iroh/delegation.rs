@@ -1,0 +1,363 @@
+//! Golem keys authorize a single Iroh endpoint. TLS proves possession of its secret.
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::convert::TryInto;
+use std::rc::Rc;
+
+use ::iroh::EndpointId;
+use anyhow::{ensure, Result};
+use ethsign::Signature;
+use sha2::{Digest, Sha256};
+use ya_core_model::NodeId;
+use ya_relay_client::crypto::CryptoProvider;
+
+const DOMAIN: &[u8] = b"golem/iroh/gsb/delegation/v1\0";
+const DAY: u64 = 24 * 60 * 60 * 1000;
+const SKEW: u64 = 60 * 1000;
+const SIGNATURE: usize = 65;
+const ENTRY: usize = 20 + SIGNATURE;
+const MAX_IDS: usize = 262_144;
+pub(super) const MAX_PARTY: usize = 128;
+pub(super) const MAX_PROOFS: usize = 8 + MAX_PARTY * ENTRY;
+
+pub(super) fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pub default: NodeId,
+    pub endpoint: EndpointId,
+    pub issued: u64,
+}
+
+impl Stamp {
+    pub fn valid(self, at: u64) -> bool {
+        self.issued <= at.saturating_add(SKEW) && at.saturating_sub(self.issued) < 2 * DAY
+    }
+
+    fn digest(self, signer: NodeId) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(DOMAIN)
+            .chain_update(self.endpoint.as_bytes())
+            .chain_update(self.default.into_array())
+            .chain_update(signer.into_array())
+            .chain_update(self.issued.to_be_bytes())
+            .finalize()
+            .into()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Party {
+    pub stamp: Stamp,
+    pub ids: Vec<NodeId>,
+}
+
+impl Party {
+    // The first signature always belongs to the default ID. Reject a whole
+    // batch if even one additional identity has no valid proof.
+    pub fn verify(endpoint: EndpointId, bytes: &[u8], at: u64) -> Result<Self> {
+        ensure!(
+            (8 + ENTRY..=MAX_PROOFS).contains(&bytes.len()),
+            "invalid delegation size"
+        );
+        let stamp = Stamp {
+            default: NodeId::from(&bytes[8..28]),
+            endpoint,
+            issued: u64::from_be_bytes(bytes[..8].try_into()?),
+        };
+        ensure!(stamp.valid(at), "invalid delegation time");
+        let entries = bytes[8..].chunks_exact(ENTRY);
+        ensure!(entries.remainder().is_empty(), "partial delegation");
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let id = NodeId::from(&entry[..20]);
+            ensure!(seen.insert(id), "duplicate identity");
+            let sig = Signature {
+                v: entry[20],
+                r: entry[21..53].try_into()?,
+                s: entry[53..].try_into()?,
+            };
+            let key = sig
+                .recover(&stamp.digest(id))
+                .map_err(|_| anyhow::anyhow!("bad delegation"))?;
+            ensure!(*key.address() == id.into_array(), "unexpected signer");
+            ids.push(id);
+        }
+        Ok(Self { stamp, ids })
+    }
+
+    pub fn verify_default(endpoint: EndpointId, bytes: &[u8], at: u64) -> Result<Self> {
+        ensure!(bytes.len() == 8 + ENTRY, "invalid default delegation");
+        Self::verify(endpoint, bytes, at)
+    }
+}
+
+/// One immutable set per identity generation. Only the supervisor can sign.
+pub(super) struct Local {
+    pub party: Party,
+    signatures: HashMap<NodeId, [u8; SIGNATURE]>,
+}
+
+impl Local {
+    pub async fn issue(
+        crypto: &impl CryptoProvider,
+        endpoint: EndpointId,
+        ids: &[NodeId],
+        issued: u64,
+    ) -> Result<Self> {
+        let default = crypto.default_id().await?;
+        ensure!(ids.contains(&default), "default locked");
+        ensure!(ids.len() <= MAX_PARTY, "too many identities");
+        let stamp = Stamp {
+            default,
+            endpoint,
+            issued,
+        };
+        let mut ids = ids.to_vec();
+        ids.sort_unstable_by_key(|id| (*id != default, id.into_array()));
+        let mut signatures = HashMap::new();
+        for &id in &ids {
+            let sig = crypto.get(id).await?.sign(&stamp.digest(id)).await?;
+            let mut proof = [0; SIGNATURE];
+            proof[0] = sig.v;
+            proof[1..33].copy_from_slice(&sig.r);
+            proof[33..].copy_from_slice(&sig.s);
+            signatures.insert(id, proof);
+        }
+        Ok(Self {
+            party: Party { stamp, ids },
+            signatures,
+        })
+    }
+
+    pub fn renew(&self, at: u64) -> bool {
+        at.saturating_sub(self.party.stamp.issued) >= DAY
+    }
+
+    pub fn publication(&self) -> Vec<u8> {
+        let stamp = self.party.stamp;
+        let mut bytes = stamp.issued.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&stamp.default.into_array());
+        bytes.extend_from_slice(&self.signatures[&stamp.default]);
+        bytes
+    }
+
+    // Repeat the default proof so that each batch is independently verifiable.
+    pub fn proofs(&self, known: &[NodeId]) -> Vec<u8> {
+        let mut out = self.publication();
+        for id in self
+            .party
+            .ids
+            .iter()
+            .skip(1)
+            .filter(|id| !known.contains(id))
+        {
+            out.extend_from_slice(&id.into_array());
+            out.extend_from_slice(&self.signatures[id]);
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct Records {
+    latest: HashMap<NodeId, Stamp>,
+    endpoints: HashMap<EndpointId, Party>,
+}
+
+/// Independent of the short-lived address cache. A disconnect cannot undo a rotation.
+#[derive(Clone, Default)]
+pub(super) struct History(Rc<RefCell<Records>>);
+
+impl History {
+    pub fn known(&self, stamp: Stamp, id: NodeId, at: u64) -> bool {
+        let entries = self.0.borrow();
+        stamp.valid(at)
+            && entries.latest.get(&stamp.default) == Some(&stamp)
+            && entries.latest.get(&id) == Some(&stamp)
+    }
+
+    pub fn current(&self, endpoint: EndpointId, at: u64) -> Option<Party> {
+        let mut party = self.0.borrow().endpoints.get(&endpoint)?.clone();
+        let stamp = party.stamp;
+        party.ids.retain(|id| self.known(stamp, *id, at));
+        (!party.ids.is_empty()).then_some(party)
+    }
+
+    // Check an entire verified batch before changing either index.
+    pub fn remember(&self, mut party: Party, at: u64) -> Result<Party> {
+        let stamp = party.stamp;
+        ensure!(stamp.valid(at), "invalid delegation time");
+        let mut records = self.0.borrow_mut();
+        let mut extra = 0;
+        for id in &party.ids {
+            if let Some(old) = records.latest.get(id) {
+                ensure!(
+                    stamp == *old || stamp.issued > old.issued,
+                    "stale or conflicting delegation"
+                );
+            } else {
+                extra += 1;
+            }
+        }
+        if let Some(old) = records.endpoints.get(&stamp.endpoint) {
+            ensure!(
+                old.stamp.default == stamp.default,
+                "unexpected default identity"
+            );
+            if old.stamp == stamp {
+                for &id in &old.ids {
+                    if records.latest.get(&id) == Some(&stamp) && !party.ids.contains(&id) {
+                        party.ids.push(id);
+                    }
+                }
+            }
+        }
+        ensure!(party.ids.len() <= MAX_PARTY, "too many identities");
+        ensure!(
+            records.latest.len() + extra <= MAX_IDS,
+            "delegation cache full"
+        );
+        if let Some(old) = records.latest.get(&stamp.default).copied() {
+            if old.default == stamp.default && old.endpoint != stamp.endpoint {
+                records.endpoints.remove(&old.endpoint);
+            }
+        }
+        for &id in &party.ids {
+            records.latest.insert(id, stamp);
+        }
+        records.endpoints.insert(stamp.endpoint, party.clone());
+        Ok(party)
+    }
+
+    pub fn expire(&self, at: u64) {
+        let mut records = self.0.borrow_mut();
+        records
+            .latest
+            .retain(|_, s| at.saturating_sub(s.issued) < 2 * DAY);
+        records
+            .endpoints
+            .retain(|_, p| at.saturating_sub(p.stamp.issued) < 2 * DAY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ya_relay_client::crypto::FallbackCryptoProvider;
+
+    fn endpoint(seed: u8) -> EndpointId {
+        ::iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[actix_web::test]
+    async fn every_alias_needs_its_own_signature_for_this_endpoint_and_time() {
+        let mut provider = FallbackCryptoProvider::default();
+        let key = ethsign::SecretKey::from_raw(&[1; 32]).unwrap();
+        let alias = NodeId::from(*key.public().address());
+        provider.add(key);
+        let default = provider.default_node_id();
+        let at = 3 * DAY;
+        let local = Local::issue(&provider, endpoint(1), &[alias, default], at)
+            .await
+            .unwrap();
+        drop(provider);
+        let published = local.publication();
+        assert_eq!(
+            Party::verify_default(endpoint(1), &published, at)
+                .unwrap()
+                .ids,
+            vec![default]
+        );
+        assert!(!local.renew(at + DAY - 1));
+        assert!(local.renew(at + DAY));
+        let proofs = local.proofs(&[]);
+        assert_eq!(published, local.proofs(&[alias]));
+        assert_eq!(
+            Party::verify(endpoint(1), &proofs, at + 2 * DAY - 1).unwrap(),
+            local.party
+        );
+        assert!(Party::verify(endpoint(1), &proofs, at + 2 * DAY).is_err());
+        assert!(Party::verify(endpoint(1), &proofs, at - SKEW - 1).is_err());
+        assert!(Party::verify(endpoint(2), &proofs, at).is_err());
+        assert!(Party::verify(endpoint(1), &proofs[..proofs.len() - 1], at).is_err());
+        assert!(Party::verify_default(endpoint(1), &proofs, at).is_err());
+        let mut forged = proofs.clone();
+        let victim = FallbackCryptoProvider::default().default_node_id();
+        forged[8 + ENTRY..28 + ENTRY].copy_from_slice(&victim.into_array());
+        assert!(Party::verify(endpoint(1), &forged, at).is_err());
+        forged[28 + ENTRY..].copy_from_slice(&published[28..]);
+        assert!(Party::verify(endpoint(1), &forged, at).is_err());
+        let mut changed = proofs.clone();
+        changed[7] ^= 1;
+        assert!(Party::verify(endpoint(1), &changed, at).is_err());
+        let mut duplicated = proofs.clone();
+        duplicated.extend_from_slice(&proofs[8 + ENTRY..]);
+        assert!(Party::verify(endpoint(1), &duplicated, at).is_err());
+    }
+
+    #[test]
+    fn only_a_newer_delegation_can_replace_a_key() {
+        let cache = History::default();
+        let default = NodeId::from([1; 20]);
+        let alias = NodeId::from([2; 20]);
+        let first = Stamp {
+            default,
+            endpoint: endpoint(1),
+            issued: DAY,
+        };
+        let next = Stamp {
+            endpoint: endpoint(2),
+            issued: DAY + 1,
+            ..first
+        };
+        let full = |stamp| Party {
+            stamp,
+            ids: vec![default, alias],
+        };
+        cache.remember(full(first), DAY).unwrap();
+        assert!(cache.known(first, alias, DAY));
+        assert!(cache
+            .remember(
+                full(Stamp {
+                    issued: DAY,
+                    ..next
+                }),
+                DAY
+            )
+            .is_err());
+        cache
+            .remember(
+                Party {
+                    stamp: next,
+                    ids: vec![default],
+                },
+                DAY,
+            )
+            .unwrap();
+        assert!(!cache.known(first, alias, DAY));
+        assert!(cache.current(first.endpoint, DAY).is_none());
+        assert!(!cache.known(next, alias, DAY));
+        assert!(cache.remember(full(first), DAY).is_err());
+        cache.remember(full(next), DAY).unwrap();
+        let other = Stamp {
+            default: NodeId::from([3; 20]),
+            ..first
+        };
+        assert!(cache
+            .remember(
+                Party {
+                    stamp: other,
+                    ids: vec![other.default, alias]
+                },
+                DAY
+            )
+            .is_err());
+        assert!(!cache.known(other, other.default, DAY));
+        cache.expire(next.issued + 2 * DAY);
+        assert!(cache.current(next.endpoint, next.issued).is_none());
+    }
+}

@@ -9,10 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use futures::{stream::FuturesOrdered, SinkExt, StreamExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
-use ya_core_model::{
-    net::{self, local::IrohSession},
-    NodeId,
-};
+use ya_core_model::{net::local::IrohSession, NodeId};
 use ya_sb_proto::{codec::GsbMessage, CallReplyCode, CallReplyType, CallRequest};
 use ya_service_bus::{untyped as bus, ResponseChunk};
 
@@ -21,7 +18,7 @@ use super::super::{
     service::{BusSender, State},
     transport::RouteBook,
 };
-use super::auth::Party;
+use super::{auth::Authenticated, pool::Pair};
 
 pub(crate) const MAX_FRAME: usize = 4 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,8 +26,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) struct Session {
     pub conn: Connection,
-    pub local: Party,
-    pub remote: Party,
+    pub auth: Authenticated,
     pub initiated: bool,
     pub created: Instant,
     pub idle_since: Cell<Instant>,
@@ -41,11 +37,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn new(conn: Connection, local: Party, remote: Party, initiated: bool) -> Rc<Self> {
+    pub fn new(conn: Connection, auth: Authenticated, initiated: bool) -> Rc<Self> {
         Rc::new(Self {
             conn,
-            local,
-            remote,
+            auth,
             initiated,
             created: Instant::now(),
             idle_since: Cell::new(Instant::now()),
@@ -74,9 +69,18 @@ impl Session {
 
     pub fn snapshot(&self) -> IrohSession {
         IrohSession {
-            local_id: self.local.acting,
-            node_id: self.remote.acting,
-            default_id: self.remote.default,
+            local_id: self.auth.local.stamp.default,
+            node_id: self.auth.remote.stamp.default,
+            default_id: self.auth.remote.stamp.default,
+            local_ids: self.auth.local.ids.clone(),
+            remote_ids: self
+                .auth
+                .remote
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| self.auth.allows(self.auth.local.stamp.default, *id))
+                .collect(),
             endpoint_id: self.conn.remote_id().to_string(),
             direction: if self.initiated {
                 "outbound"
@@ -99,11 +103,21 @@ impl Session {
         }
     }
 
-    pub async fn open(self: &Rc<Self>, permit: OwnedSemaphorePermit) -> Result<RpcStream> {
-        ensure!(!self.draining.get(), "session retiring");
+    pub async fn open(
+        self: &Rc<Self>,
+        pair: Pair,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<RpcStream> {
+        ensure!(
+            !self.draining.get() && self.auth.allows(pair.0, pair.1),
+            "session retiring"
+        );
         let (tx, rx) = self.conn.open_bi().await?;
-        ensure!(!self.draining.get(), "session retiring");
-        Ok(RpcStream::new(self.clone(), tx, rx, permit))
+        ensure!(
+            !self.draining.get() && self.auth.allows(pair.0, pair.1),
+            "session retiring"
+        );
+        Ok(RpcStream::new(self.clone(), tx, rx, permit, Some(pair)))
     }
 }
 
@@ -113,6 +127,7 @@ pub(crate) struct RpcStream {
     rx: RecvStream,
     _permit: OwnedSemaphorePermit,
     finished: bool,
+    outgoing: Option<Pair>,
 }
 
 impl Drop for RpcStream {
@@ -134,18 +149,24 @@ fn frame_length(header: [u8; 4]) -> Result<usize> {
     Ok(len)
 }
 
-fn destination(request: &CallRequest, local: NodeId, remote: NodeId) -> Result<()> {
+fn destination(request: &CallRequest) -> Result<Pair> {
+    let remote = request.caller.parse::<NodeId>()?;
     ensure!(request.caller == remote.to_string(), "caller mismatch");
-    let prefix = format!("{}/", net::net_service(local));
+    let (to, service) = request
+        .address
+        .strip_prefix("/net/")
+        .and_then(|path| path.split_once('/'))
+        .context("wrong Reliable destination")?;
+    let local = to.parse::<NodeId>()?;
     ensure!(
-        request.address.starts_with(&prefix) && request.address.len() > prefix.len(),
+        to == local.to_string() && !service.is_empty(),
         "wrong Reliable destination"
     );
     ensure!(
         !request.request_id.is_empty() && request.request_id.len() <= 128,
         "invalid request id"
     );
-    Ok(())
+    Ok((local, remote))
 }
 
 impl RpcStream {
@@ -154,6 +175,7 @@ impl RpcStream {
         tx: SendStream,
         rx: RecvStream,
         permit: OwnedSemaphorePermit,
+        outgoing: Option<Pair>,
     ) -> Self {
         session.streams.set(session.active() + 1);
         Self {
@@ -162,6 +184,7 @@ impl RpcStream {
             rx,
             _permit: permit,
             finished: false,
+            outgoing,
         }
     }
 
@@ -204,6 +227,8 @@ impl RpcStream {
         id: &str,
         mut replies: Option<BusSender>,
     ) -> Result<()> {
+        let pair = self.outgoing.context("not an outgoing stream")?;
+        ensure!(self.session.auth.allows(pair.0, pair.1), "stale delegation");
         self.write(data).await?;
         self.tx.finish()?;
         if let Some(tx) = replies.as_mut() {
@@ -258,11 +283,6 @@ impl RpcStream {
             bail!("expected request")
         };
         self.fin().await?;
-        destination(
-            &request,
-            self.session.local.acting,
-            self.session.remote.acting,
-        )?;
         Ok((self, request))
     }
 
@@ -274,16 +294,13 @@ impl RpcStream {
 
     fn dispatch(mut self, state: &State, request: CallRequest, book: &RouteBook) {
         let session = self.session.clone();
-        if session.conn.close_reason().is_some() {
+        let Ok((local, remote)) = destination(&request) else {
+            return;
+        };
+        if session.conn.close_reason().is_some() || !session.auth.allows(local, remote) {
             return;
         }
-        let active = book.incoming(
-            session.local.acting,
-            session.remote.acting,
-            "Reliable",
-            "iroh",
-            session.path(),
-        );
+        let active = book.incoming(local, remote, "Reliable", "iroh", session.path());
         let Some(address) = state.get_public_service(&request.address) else {
             return;
         };
@@ -344,9 +361,9 @@ pub(super) async fn serve(
         tokio::select! {
             accepted=session.conn.accept_bi(),if reads.len()<super::STREAMS as usize=>{
                 let Ok((tx,rx))=accepted else{break;};
-                if session.draining.get() {drop((tx,rx));continue;}
+                if session.draining.get() || !session.auth.valid() {drop((tx,rx));continue;}
                 let Ok(permit)=capacity.clone().try_acquire_owned() else{drop((tx,rx));continue;};
-                let stream=RpcStream::new(session.clone(),tx,rx,permit);
+                let stream=RpcStream::new(session.clone(),tx,rx,permit,None);
                 reads.push_back(timeout(READ_TIMEOUT,stream.request()));
             }
             next=reads.next(),if !reads.is_empty()=>{
@@ -363,12 +380,13 @@ mod tests {
     use super::*;
     use crate::hybrid::iroh::{
         auth,
+        delegation::{now, History, Local, Party},
         pool::{Budget, Pool, Settings},
     };
     use ::iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
     use futures::channel::mpsc;
     use tokio::sync::Notify;
-    use ya_core_model::net::GsbRemotePing;
+    use ya_core_model::net::{self, GsbRemotePing};
     use ya_relay_client::crypto::FallbackCryptoProvider;
     use ya_service_bus::{serialization, typed, RpcMessage};
 
@@ -392,14 +410,14 @@ mod tests {
             .unwrap()
     }
 
-    async fn ping(session: &Rc<Session>, capacity: &Arc<Semaphore>, id: &str) {
+    async fn ping(session: &Rc<Session>, capacity: &Arc<Semaphore>, pair: Pair, id: &str) {
         let address = format!(
             "{}/iroh-test/{id}/{}",
-            net::net_service(session.remote.acting),
+            net::net_service(pair.1),
             GsbRemotePing::ID
         );
         let data = codec::encode_request(
-            session.local.acting,
+            pair.0,
             address,
             id.into(),
             serialization::to_vec(&GsbRemotePing {}).unwrap(),
@@ -409,7 +427,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let permit = capacity.clone().acquire_owned().await.unwrap();
         session
-            .open(permit)
+            .open(pair, permit)
             .await
             .unwrap()
             .submit(&data, id, Some(tx))
@@ -421,6 +439,62 @@ mod tests {
         let response: Result<GsbRemotePing, net::GenericNetError> =
             serialization::from_slice(&reply).unwrap();
         assert_eq!(response.unwrap(), GsbRemotePing {});
+    }
+
+    #[actix_web::test]
+    async fn cached_hello_supplements_aliases_then_reuses_and_renews_them() {
+        timeout(Duration::from_secs(15), async {
+            let (client, server) = futures::join!(loopback(), loopback());
+            let (a, caller) = test_identity(3);
+            let (b, target) = test_identity(4);
+            let at = now() - 10;
+            let ids = [a.default_node_id(), caller];
+            let first = Local::issue(&a, client.id(), &ids, at).await.unwrap();
+            let renewed = Local::issue(&a, client.id(), &ids, at + 1).await.unwrap();
+            let acceptor = Local::issue(&b, server.id(), &[b.default_node_id(), target], at)
+                .await
+                .unwrap();
+            let (outgoing, incoming) = (History::default(), History::default());
+            for (endpoint, local, cache) in [
+                (client.id(), &first, &incoming),
+                (server.id(), &acceptor, &outgoing),
+            ] {
+                let proof = Party::verify_default(endpoint, &local.publication(), now()).unwrap();
+                cache.remember(proof, now()).unwrap();
+            }
+            assert!(!incoming.known(first.party.stamp, caller, now()));
+            let mut sessions = Vec::new();
+            for local in [&first, &first, &renewed] {
+                let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+                let (dial, accept) = futures::join!(client.connect(addr, auth::ALPN), async {
+                    server.accept().await.unwrap().await.unwrap()
+                });
+                let dial = dial.unwrap();
+                let (left, right) = futures::join!(
+                    auth::authenticate(
+                        &dial,
+                        local,
+                        &outgoing,
+                        Some((caller, target, acceptor.party.stamp)),
+                        |_| true,
+                        |_| panic!("unexpected admission")
+                    ),
+                    auth::authenticate(&accept, &acceptor, &incoming, None, |_| true, |_| Ok(())),
+                );
+                let (left, right) = (left.unwrap(), right.unwrap());
+                assert!(left.allows(caller, target));
+                assert!(right.allows(target, caller));
+                assert!(incoming.known(local.party.stamp, caller, now()));
+                sessions.push(right);
+                dial.close(0u32.into(), b"test");
+            }
+            assert!(!sessions[0].allows(target, caller));
+            assert!(!sessions[1].valid());
+            assert!(sessions[2].valid());
+            futures::join!(client.close(), server.close());
+        })
+        .await
+        .expect("cached handshake did not finish");
     }
 
     // Only the test endpoints use loopback. No external relay or discovery is needed.
@@ -435,6 +509,19 @@ mod tests {
             let outbound = outbound.unwrap();
             let (a, caller) = test_identity(1);
             let (b, target) = test_identity(2);
+            let a_id = a.default_node_id();
+            let b_id = b.default_node_id();
+            let local_a = Local::issue(&a, client.id(), &[caller, a_id], now())
+                .await
+                .unwrap();
+            let local_b = Local::issue(&b, server.id(), &[b_id, target], now())
+                .await
+                .unwrap();
+            drop((a, b));
+            let (left_cache, right_cache) = (History::default(), History::default());
+            let published =
+                Party::verify_default(server.id(), &local_b.publication(), now()).unwrap();
+            let stamp = left_cache.remember(published, now()).unwrap().stamp;
             let config = Settings::read(|key| {
                 (key == "YA_NET_IROH_INBOUND_MAX_CONNECTIONS").then(|| "1".into())
             });
@@ -445,18 +532,18 @@ mod tests {
             let (left, right) = futures::join!(
                 auth::authenticate(
                     &outbound,
-                    client.id(),
-                    &a,
-                    Some((caller, target)),
-                    |id| id == caller || id == a.default_node_id(),
+                    &local_a,
+                    &left_cache,
+                    Some((caller, target, stamp)),
+                    |id| id == caller || id == a_id,
                     |_| panic!("unexpected admission")
                 ),
                 auth::authenticate(
                     &inbound,
-                    server.id(),
-                    &b,
+                    &local_b,
+                    &right_cache,
                     None,
-                    |id| id == target || id == b.default_node_id(),
+                    |id| id == target || id == b_id,
                     |id| {
                         lease = pool.reserve_peer(id, client.id(), config.per_peer);
                         ensure!(lease.is_some());
@@ -467,17 +554,25 @@ mod tests {
             let (left, right) = (left.unwrap(), right.unwrap());
             assert_eq!(left.local, right.remote);
             assert_eq!(right.local, left.remote);
-            assert_eq!(right.remote.acting, caller);
-            assert_eq!(left.remote.acting, target);
-            let from = Session::new(outbound, left.local, left.remote, true);
-            let to = Session::new(inbound, right.local, right.remote, false);
+            assert!(right.allows(target, caller));
+            assert!(left.allows(a_id, b_id));
+            assert!(!right.allows(target, NodeId::from([9; 20])));
+            assert!(!right.allows(NodeId::from([8; 20]), caller));
+            let from = Session::new(outbound, left, true);
+            let to = Session::new(inbound, right, false);
             pool.insert(to.clone(), inbound_budget.reserve().unwrap(), lease);
             let mut caller_pool = Pool::default();
             caller_pool.insert(from.clone(), outbound_budget.reserve().unwrap(), None);
-            assert!(pool
-                .reserve_peer(a.default_node_id(), client.id(), 1)
-                .is_none());
-            assert!(pool.get((target, caller)).is_some());
+            assert!(pool.reserve_peer(a_id, client.id(), 1).is_none());
+            for pair in [
+                (target, caller),
+                (b_id, caller),
+                (target, a_id),
+                (b_id, a_id),
+            ] {
+                assert!(Rc::ptr_eq(&pool.get(pair).unwrap(), &to));
+            }
+            assert_eq!(pool.iter().count(), 1);
             let capacity = Arc::new(Semaphore::new(4));
             let started = Rc::new(Notify::new());
             let release = Rc::new(Notify::new());
@@ -498,7 +593,7 @@ mod tests {
             let _fast = typed::bind_with_caller(
                 "/public/iroh-test/fast",
                 move |id, ping: GsbRemotePing| async move {
-                    assert_eq!(id, caller.to_string());
+                    assert_eq!(id, a_id.to_string());
                     Ok(ping)
                 },
             );
@@ -510,8 +605,11 @@ mod tests {
                 },
             );
             let respond = |session: &Rc<Session>| {
-                let local = session.local.acting;
-                let state = State::new([local], [net::net_service(local)].into());
+                let ids = &session.auth.local.ids;
+                let state = State::new(
+                    ids.iter().copied(),
+                    ids.iter().map(net::net_service).collect(),
+                );
                 tokio::task::spawn_local(serve(
                     session.clone(),
                     state.clone(),
@@ -520,15 +618,15 @@ mod tests {
                 ))
             };
             let workers = [respond(&from), respond(&to)];
-            futures::join!(ping(&from, &capacity, "slow"), async {
+            futures::join!(ping(&from, &capacity, (caller, target), "slow"), async {
                 started.notified().await;
                 assert_eq!(from.snapshot().active_streams, 1);
                 // The only inbound slot is over the watermark. It cannot
                 // rotate while the slow request holds it.
                 pool.sweep(&config, to.created + config.min_idle);
                 assert!(pool.get((target, caller)).is_some());
-                ping(&from, &capacity, "fast").await;
-                ping(&to, &capacity, "reverse").await;
+                ping(&from, &capacity, (a_id, b_id), "fast").await;
+                ping(&to, &capacity, (target, a_id), "reverse").await;
                 assert_eq!(from.snapshot().active_streams, 1);
                 // Sustained saturation and age retire sessions without cutting
                 // off the active request in either direction.
@@ -557,9 +655,7 @@ mod tests {
             );
             assert!(caller_pool.iter().next().is_none());
             assert!(inbound_budget.reserve().is_ok());
-            assert!(pool
-                .reserve_peer(a.default_node_id(), client.id(), 1)
-                .is_some());
+            assert!(pool.reserve_peer(a_id, client.id(), 1).is_some());
             for worker in workers {
                 worker.abort();
             }
@@ -579,11 +675,14 @@ mod tests {
             request_id: "1".into(),
             ..Default::default()
         };
-        destination(&req, local, remote).unwrap();
-        assert!(destination(&req, local, local).is_err());
-        assert!(destination(&req, remote, remote).is_err());
+        assert_eq!(destination(&req).unwrap(), (local, remote));
+        req.caller = "not-an-id".into();
+        assert!(destination(&req).is_err());
+        req.caller = remote.to_string();
+        req.address = format!("/net/{local}/");
+        assert!(destination(&req).is_err());
         req.address = format!("/udp/net/{local}/service");
-        assert!(destination(&req, local, remote).is_err());
+        assert!(destination(&req).is_err());
         assert!(frame_length([0; 4]).is_err());
         assert!(frame_length(u32::MAX.to_be_bytes()).is_err());
         assert_eq!(frame_length(42u32.to_be_bytes()).unwrap(), 42);

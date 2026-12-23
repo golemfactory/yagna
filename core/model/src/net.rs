@@ -247,6 +247,10 @@ pub mod local {
     #[serde(rename_all = "camelCase")]
     pub struct IrohSession {
         pub local_id: NodeId,
+        #[serde(default)]
+        pub local_ids: Vec<NodeId>,
+        #[serde(default)]
+        pub remote_ids: Vec<NodeId>,
         pub node_id: NodeId,
         pub default_id: NodeId,
         pub endpoint_id: String,

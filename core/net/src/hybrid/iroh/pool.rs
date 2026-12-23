@@ -152,8 +152,8 @@ struct Entry {
 
 #[derive(Default)]
 pub(super) struct Pool {
-    // A retiring connection may coexist with a replacement for the same pair.
-    routes: HashMap<Pair, usize>,
+    // All unlocked local identities share one route per proved remote alias.
+    routes: HashMap<NodeId, usize>,
     entries: HashMap<usize, Entry>,
     peers: PeerCounts,
 }
@@ -164,12 +164,13 @@ impl Pool {
     }
 
     pub fn get(&self, pair: Pair) -> Option<Rc<Session>> {
-        let s = &self.entries.get(self.routes.get(&pair)?)?.session;
-        (!s.draining.get() && s.conn.close_reason().is_none()).then(|| s.clone())
+        let s = &self.entries.get(self.routes.get(&pair.1)?)?.session;
+        (!s.draining.get() && s.conn.close_reason().is_none() && s.auth.allows(pair.0, pair.1))
+            .then(|| s.clone())
     }
 
     // Reserve both keys after the remote proofs have been verified and
-    // before signing for the server. Count concurrent handshakes as well.
+    // before sending Ready. Count concurrent handshakes as well.
     pub fn reserve_peer(
         &self,
         default: NodeId,
@@ -200,8 +201,9 @@ impl Pool {
         peer: Option<PeerLease>,
     ) {
         let id = session.conn.stable_id();
-        self.routes
-            .insert((session.local.acting, session.remote.acting), id);
+        for &peer in &session.auth.remote.ids {
+            self.routes.insert(peer, id);
+        }
         self.entries.insert(
             id,
             Entry {
@@ -214,10 +216,10 @@ impl Pool {
 
     pub fn remove(&mut self, id: usize) {
         if let Some(entry) = self.entries.remove(&id) {
-            let s = entry.session;
-            let key = (s.local.acting, s.remote.acting);
-            if self.routes.get(&key) == Some(&id) {
-                self.routes.remove(&key);
+            for key in &entry.session.auth.remote.ids {
+                if self.routes.get(key) == Some(&id) {
+                    self.routes.remove(key);
+                }
             }
         }
     }
@@ -233,14 +235,14 @@ impl Pool {
     pub fn disconnect(&mut self, peer: NodeId) -> HashSet<NodeId> {
         let mut peers = HashSet::from([peer]);
         for s in self.iter() {
-            if s.remote.acting == peer || s.remote.default == peer {
-                peers.insert(s.remote.default);
+            if s.auth.remote.ids.contains(&peer) {
+                peers.insert(s.auth.remote.stamp.default);
             }
         }
         let mut closed = Vec::new();
         for s in self.iter() {
-            if peers.contains(&s.remote.default) {
-                peers.insert(s.remote.acting);
+            if peers.contains(&s.auth.remote.stamp.default) {
+                peers.extend(s.auth.remote.ids.iter().copied());
                 s.conn.close(0u32.into(), b"disconnect");
                 closed.push(s.conn.stable_id());
             }
@@ -257,7 +259,7 @@ impl Pool {
         let mut closed = Vec::new();
         for (&id, entry) in &self.entries {
             let s = &entry.session;
-            if now.duration_since(s.created) >= settings.lifetime {
+            if now.duration_since(s.created) >= settings.lifetime || !s.auth.valid() {
                 s.draining.set(true);
             }
             if s.draining.get() {

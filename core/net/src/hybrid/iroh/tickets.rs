@@ -9,11 +9,34 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use ya_core_model::{net::local::PeerTicket, NodeId};
 use ya_relay_client::{
-    model::{IROH_TICKET_V1, MAX_ADDRESS_BYTES},
+    model::{AlternativeAddress, IROH_TICKET_V1, MAX_ADDRESS_BYTES},
     Client,
 };
 
-use super::{RelayDiscovery, LOOKUP_TIMEOUT};
+use super::{
+    delegation::{now, History, Party, Stamp},
+    RelayDiscovery, LOOKUP_TIMEOUT,
+};
+
+const DELEGATION: &str = "iroh-delegation.v1";
+
+// Only the endpoint supervisor updates the local list. Publish and withdraw
+// both entries in the same signed revision, preserving other transports.
+pub(super) fn update(
+    mut entries: Vec<AlternativeAddress>,
+    publication: Option<(Vec<u8>, Vec<u8>)>,
+) -> Vec<AlternativeAddress> {
+    entries.retain(|a| a.network != IROH_TICKET_V1 && a.network != DELEGATION);
+    if let Some((ticket, delegation)) = publication {
+        for (network, address) in [(IROH_TICKET_V1, ticket), (DELEGATION, delegation)] {
+            entries.push(AlternativeAddress {
+                network: network.into(),
+                address,
+            });
+        }
+    }
+    entries
+}
 
 const MAX_LOOKUPS: usize = 256;
 
@@ -39,11 +62,31 @@ fn decode(bytes: &[u8], map: &RelayMap) -> Option<EndpointAddr> {
     approved(ticket.endpoint_addr(), map)
 }
 
-pub(super) type Hint = Result<EndpointAddr, &'static str>;
+pub(super) type Hint = Result<(EndpointAddr, Stamp), &'static str>;
+
+fn published(entries: &[AlternativeAddress], map: &RelayMap, history: &History) -> Hint {
+    let get = |network: &str| {
+        let mut values = entries.iter().filter(|e| e.network == network);
+        let value = values.next().ok_or("absent")?;
+        if values.next().is_some() {
+            return Err("rejected");
+        }
+        Ok(value.address.as_slice())
+    };
+    let addr = decode(get(IROH_TICKET_V1)?, map).ok_or("rejected")?;
+    let at = now();
+    let delegation = Party::verify_default(addr.id, get(DELEGATION).map_err(|_| "rejected")?, at)
+        .map_err(|_| "rejected")?;
+    let stamp = history
+        .remember(delegation, at)
+        .map_err(|_| "rejected")?
+        .stamp;
+    Ok((addr, stamp))
+}
 
 pub(super) fn describe(hint: Hint) -> PeerTicket {
     match hint {
-        Ok(addr) => PeerTicket {
+        Ok((addr, _)) => PeerTicket {
             status: "usable".into(),
             endpoint_id: Some(addr.id.to_string()),
             relay_urls: addr.relay_urls().map(ToString::to_string).collect(),
@@ -63,20 +106,23 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(RefCell<HashMap<NodeId, Rc<Mutex<Entry>>>>);
+pub(super) struct Cache {
+    entries: RefCell<HashMap<NodeId, Rc<Mutex<Entry>>>>,
+    pub history: History,
+}
 
 impl Cache {
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.entries.borrow_mut().clear();
     }
     pub fn forget(&self, peer: NodeId) {
-        self.0.borrow_mut().remove(&peer);
+        self.entries.borrow_mut().remove(&peer);
     }
 
     // Hold the per-identity lock through the bounded relay query, never a RefCell borrow.
     pub async fn lookup(&self, client: &Client, relays: &RelayDiscovery, peer: NodeId) -> Hint {
         let slot = {
-            let mut entries = self.0.borrow_mut();
+            let mut entries = self.entries.borrow_mut();
             if entries.len() >= MAX_LOOKUPS && !entries.contains_key(&peer) {
                 let key = entries
                     .iter()
@@ -94,19 +140,17 @@ impl Cache {
         };
         let mut entry = slot.lock().await;
         if let Some((until, hint)) = &entry.cached {
-            if *until > Instant::now() {
+            let current = match hint {
+                Ok((_, stamp)) => self.history.known(*stamp, stamp.default, now()),
+                Err(_) => true,
+            };
+            if *until > Instant::now() && current {
                 metrics::counter!("net.iroh.cache_hit", 1);
                 return hint.clone();
             }
         }
-        let hint = match timeout(
-            LOOKUP_TIMEOUT,
-            client.find_alternative_address(peer, IROH_TICKET_V1),
-        )
-        .await
-        {
-            Ok(Ok(Some(bytes))) => decode(&bytes, &relays.0.borrow().map).ok_or("rejected"),
-            Ok(Ok(None)) => Err("absent"),
+        let hint = match timeout(LOOKUP_TIMEOUT, client.find_alternative_addresses(peer)).await {
+            Ok(Ok(entries)) => published(&entries, &relays.0.borrow().map, &self.history),
             _ => Err("unavailable"),
         };
         let ttl = match &hint {
@@ -132,6 +176,46 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::hybrid::iroh::RelayPool;
+    #[actix_web::test]
+    async fn relay_record_preserves_other_transports_and_rejects_stale_keys() {
+        use super::super::delegation::Local;
+        use ya_relay_client::crypto::FallbackCryptoProvider;
+        let map = RelayPool::from_targets(vec![("iroh.dev.golem.network.".into(), 443)]).map;
+        let history = History::default();
+        let other = vec![AlternativeAddress {
+            network: "other".into(),
+            address: vec![1],
+        }];
+        let signer = FallbackCryptoProvider::default();
+        let id = signer.default_node_id();
+        let at = now();
+        let mut entries = other.clone();
+        let mut old = Vec::new();
+        for seed in 1..=2 {
+            let ep = ::iroh::SecretKey::from_bytes(&[seed; 32]).public();
+            let addr = EndpointAddr::new(ep)
+                .with_relay_url("https://iroh.dev.golem.network/".parse().unwrap());
+            let local = Local::issue(&signer, ep, &[id], at - 2 + u64::from(seed))
+                .await
+                .unwrap();
+            let ticket = publication(&addr, &map).unwrap();
+            entries = update(entries, Some((ticket, local.publication())));
+            assert_eq!(entries.len(), 3);
+            assert_eq!(
+                published(&entries, &map, &history).unwrap(),
+                (addr, local.party.stamp)
+            );
+            if seed == 1 {
+                old = entries.clone();
+            }
+        }
+        assert!(published(&old, &map, &history).is_err());
+        assert!(published(&entries[..2], &map, &history).is_err());
+        entries[2].address = old[2].address.clone();
+        assert!(published(&entries, &map, &History::default()).is_err());
+        assert_eq!(update(entries, None), other);
+    }
+
     #[test]
     fn only_a_canonical_ticket_with_a_selected_path_can_be_used() {
         let map = RelayPool::from_targets(vec![("iroh.dev.golem.network.".into(), 443)]).map;
