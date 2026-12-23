@@ -30,6 +30,8 @@ use ya_utils_networking::resolver;
 pub const ALPN: &[u8] = b"golem/exeunit-link/1";
 /// Relays and direct addresses in a ticket, ours or a peer's.
 const MAX_TICKET_ADDRS: usize = 24;
+/// Longest ticket of a peer that is decoded, in characters.
+const MAX_TICKET_LEN: usize = 4096;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a new endpoint waits for its relay, so that its ticket is full.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,6 +105,11 @@ pub fn ticket(addr: EndpointAddr) -> String {
 // Open: the relays and addresses of a ticket are dialed as they are. The
 // transport between daemons takes only relays of its own map (`tickets.rs`).
 pub fn parse_ticket(ticket: &str) -> anyhow::Result<EndpointAddr> {
+    anyhow::ensure!(
+        ticket.len() <= MAX_TICKET_LEN,
+        "ticket of {} characters",
+        ticket.len()
+    );
     let addr = EndpointAddr::from(ticket.parse::<EndpointTicket>()?);
     anyhow::ensure!(
         addr.addrs.len() <= MAX_TICKET_ADDRS,
@@ -220,7 +227,7 @@ mod tests {
     use iroh::TransportAddr;
 
     #[test]
-    fn ticket_with_too_many_addresses_is_refused() {
+    fn oversized_tickets_are_refused() {
         let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let ticket = |addrs: usize| {
             let addrs = (0..addrs).map(|n| TransportAddr::Ip(([127, 0, 0, 1], n as u16).into()));
@@ -230,5 +237,8 @@ mod tests {
         assert_eq!(parse_ticket(&ticket(MAX_TICKET_ADDRS)).unwrap().id, id);
         assert!(parse_ticket(&ticket(MAX_TICKET_ADDRS + 1)).is_err());
         assert!(parse_ticket("not a ticket").is_err());
+
+        let long = parse_ticket(&"a".repeat(MAX_TICKET_LEN + 1)).unwrap_err();
+        assert!(long.to_string().contains("characters"));
     }
 }
