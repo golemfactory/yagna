@@ -34,10 +34,15 @@ jobs:
         run: mise run ci:lock
 
       - name: Check production HTTP certificate roots
-        run: python3 .github/scripts/check_reqwest_tls.py
+        run: |
+          python3 .github/scripts/test_check_reqwest_tls.py
+          python3 .github/scripts/check_reqwest_tls.py
 
       - name: Validate workflows
         run: mise run ci:workflows
+
+      - name: Check Packslip package variants
+        run: python3 .github/scripts/test_packslip_manifest.py
 
       - name: Check formatting
         run: mise run ci:fmt

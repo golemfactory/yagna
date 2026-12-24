@@ -76,6 +76,7 @@ impl YagnaMock {
             .env("YA_NET_TYPE", "hybrid")
             .env("YA_NET_BIND_URL", "udp://0.0.0.0:0")
             .env("YA_NET_RELAY_HOST", "yacn2a.dev.golem.network:7477")
+            .env("YA_NET_IROH_ENABLED", "false")
             .env("GSB_URL", gsb_url);
         self
     }

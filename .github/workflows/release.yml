@@ -75,6 +75,8 @@ jobs:
     name: Create release
     runs-on: ubuntu-latest
     needs: prepare-release-tag
+    outputs:
+      tag: ${{ steps.version.outputs.version-full }}
     steps:
       - uses: actions/checkout@v5
 
@@ -236,6 +238,16 @@ jobs:
           TAG_NAME: ${{ steps.version.outputs.version-full }}
         run: |
           bash .ci/pack-build.sh
+      - name: Save both archives for Packslip
+        uses: actions/upload-artifact@v7
+        with:
+          name: packslip-${{ matrix.os }}
+          path: |
+            releases/${{ steps.pack.outputs.requestorArtifact }}
+            releases/${{ steps.pack.outputs.providerArtifact }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
       - name: Upload Release Asset [Requestor]
         id: upload-release-asset-req
         uses: actions/upload-release-asset@v1
@@ -317,6 +329,16 @@ jobs:
           TAG_NAME: ${{ steps.version.outputs.version-full }}
         run: |
           bash .ci/pack-build.sh
+      - name: Save both archives for Packslip
+        uses: actions/upload-artifact@v7
+        with:
+          name: packslip-linux-aarch64
+          path: |
+            releases/${{ steps.pack.outputs.requestorArtifact }}
+            releases/${{ steps.pack.outputs.providerArtifact }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
       - name: Upload Release Asset [Requestor]
         id: upload-release-asset-req
         uses: actions/upload-release-asset@v1
@@ -337,6 +359,36 @@ jobs:
           asset_path: ./releases/${{ steps.pack.outputs.providerArtifact }}
           asset_name: ${{ steps.pack.outputs.providerArtifact }}
           asset_content_type: ${{ steps.pack.outputs.providerMedia }}
+
+  packslip:
+    name: Sign requestor and provider archives
+    needs: [create-release, build, build-aarch64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Collect archives from this build
+        uses: actions/download-artifact@v8
+        with:
+          pattern: packslip-*
+          merge-multiple: true
+          path: releases
+      - name: Check both variants and generate release.toml
+        id: manifest
+        env:
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: python3 .github/scripts/packslip_manifest.py "$TAG"
+      - uses: jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b # v1.12.2
+        with:
+          tag: ${{ needs.create-release.outputs.tag }}
+          version: ${{ steps.manifest.outputs.version }}
+          manifest: releases/release.toml
+          artifacts: ${{ steps.manifest.outputs.artifacts }}
 
   build-deb:
     needs: create-release

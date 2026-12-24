@@ -1,11 +1,13 @@
-use anyhow::anyhow;
-use futures::future::join_all;
+use super::transport::Router;
 use futures::TryFutureExt;
+use futures::{stream, StreamExt};
 use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use ya_client_model::node_id::InvalidLengthError;
 use ya_client_model::NodeId;
+use ya_core_model::net::local::{Route, TransportChoice as Choice};
+use ya_relay_client::model::TransportType;
 
 use ya_core_model::net as ya_net;
 use ya_core_model::net::local::{FindNodeResponse, GsbPingResponse, StatusError};
@@ -18,26 +20,103 @@ use ya_service_bus::timeout::IntoTimeoutFuture;
 use ya_service_bus::typed::ServiceBinder;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
-pub(crate) fn bind_service(base_client: Client) {
-    let client = base_client.clone();
-    let _ = bus::bind(model::BUS_ID, move |ping: model::GsbPing| {
-        cli_ping(client.clone(), ping.nodes)
-            .map_err(|e| StatusError::RuntimeException(e.to_string()))
+pub(super) fn bind_service(
+    router: Router,
+    #[cfg(feature = "iroh")] relays: super::iroh::RelayDiscovery,
+) {
+    let base_client = router.client.clone();
+    let _ = bus::bind(model::BUS_ID, move |_: model::IrohRelayStatus| {
+        #[cfg(feature = "iroh")]
+        let status = relays.status();
+        #[cfg(not(feature = "iroh"))]
+        let status = model::IrohRelayStatusResponse {
+            relay_source: model::IrohRelaySource::NotBuilt,
+            relay_urls: Vec::new(),
+        };
+        futures::future::ok(status)
     });
 
+    let status = router.clone();
+    bus::bind(model::BUS_ID, move |_: model::TransportStatus| {
+        let router = status.clone();
+        async move { Ok(router.status().await) }
+    });
+    let sessions = router.clone();
+    bus::bind(model::BUS_ID, move |_: model::TransportSessions| {
+        futures::future::ok(sessions.sessions())
+    });
+    let routes = router.clone();
+    bus::bind(model::BUS_ID, move |req: model::TransportRoutes| {
+        let router = routes.clone();
+        async move { Ok(router.routes(req.node).await) }
+    });
+    let find = router.clone();
+    bus::bind(model::BUS_ID, move |req: model::TransportFind| {
+        let router = find.clone();
+        async move { Ok(router.find(req.node).await) }
+    });
+    let connect_router = router.clone();
+    bus::bind(model::BUS_ID, move |req: model::TransportConnect| {
+        let router = connect_router.clone();
+        async move {
+            let me = router.client.node_id();
+            let route = if router.state.is_local(req.node) {
+                anyhow::ensure!(
+                    req.transport == Choice::Auto,
+                    "cannot force a transport for local delivery"
+                );
+                Route {
+                    transport: "local".into(),
+                    path: "local".into(),
+                    reused: true,
+                    ..Default::default()
+                }
+            } else {
+                router
+                    .route(
+                        (me, req.node, TransportType::Reliable),
+                        req.transport,
+                        true,
+                        None,
+                    )
+                    .await?
+            };
+            let node =
+                tokio::time::timeout(Duration::from_secs(3), lookup(&router.client, req.node))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+            Ok(model::PreparedRoute { node, route })
+        }
+        .map_err(status_err)
+    });
+    let probe = router.clone();
+    bus::bind(model::BUS_ID, move |req: model::TransportPing| {
+        let router = probe.clone();
+        async move { Ok(probes(router, req.node.into_iter().collect(), req.transport, false).await) }
+    });
+    let legacy = router.clone();
+    let _ = bus::bind(model::BUS_ID, move |req: model::GsbPing| {
+        let router = legacy.clone();
+        async move {
+            Ok(probes(router, req.nodes, Choice::YaRelay, true)
+                .await
+                .into_iter()
+                .map(|p| p.legacy)
+                .collect())
+        }
+    });
     let client = base_client.clone();
     let _ = bus::bind(model::BUS_ID, move |msg: model::Connect| {
         connect(client.clone(), msg).map_err(|e| GenericNetError(e.to_string()))
     });
-
-    let client = base_client.clone();
     let _ = bus::bind(model::BUS_ID, move |msg: model::Disconnect| {
-        let client = client.clone();
+        let router = router.clone();
         async move {
-            client
+            router
                 .disconnect(msg.node)
-                .map_err(|e| GenericNetError(e.to_string()))
                 .await
+                .map_err(|e| GenericNetError(e.to_string()))
         }
     });
 
@@ -130,26 +209,7 @@ pub(crate) fn bind_service(base_client: Client) {
         let client = find_node_client.clone();
         async move {
             let node_id: NodeId = find.node_id.parse()?;
-            let node = client.find_node(node_id).await?;
-            Ok(FindNodeResponse {
-                identities: node
-                    .identities
-                    .into_iter()
-                    .map(|id| NodeId::try_from(&id.node_id))
-                    .collect::<Result<Vec<NodeId>, InvalidLengthError>>()?,
-                endpoints: node
-                    .endpoints
-                    .into_iter()
-                    .map(|ep| {
-                        ep.address
-                            .parse()
-                            .map(|ip: IpAddr| SocketAddr::new(ip, ep.port as u16))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                seen: node.seen_ts,
-                slot: node.slot,
-                encryption: node.supported_encryptions,
-            })
+            lookup(&client, node_id).await
         }
         .map_err(status_err)
     });
@@ -188,112 +248,127 @@ pub async fn connect(client: Client, msg: model::Connect) -> anyhow::Result<Find
         let _ = client.forward_unreliable(msg.node).await?;
     }
 
-    let res = client.find_node(msg.node).await?;
-    let identities = res
-        .identities
-        .into_iter()
-        .map(|i| NodeId::try_from(&i.node_id.to_vec()))
-        .collect::<Result<Vec<NodeId>, _>>()?;
-    let endpoints = res
-        .endpoints
-        .into_iter()
-        .map(|e| {
-            e.address
-                .parse()
-                .map(|ip: IpAddr| SocketAddr::new(ip, e.port as u16))
-        })
-        .collect::<Result<Vec<SocketAddr>, _>>()?;
+    lookup(&client, msg.node).await
+}
 
+async fn lookup(client: &Client, node_id: NodeId) -> anyhow::Result<FindNodeResponse> {
+    let node = client.find_node(node_id).await?;
     Ok(FindNodeResponse {
-        identities,
-        endpoints,
-        seen: res.seen_ts,
-        slot: res.slot,
-        encryption: res.supported_encryptions,
+        identities: node
+            .identities
+            .into_iter()
+            .map(|id| NodeId::try_from(&id.node_id))
+            .collect::<Result<Vec<NodeId>, InvalidLengthError>>()?,
+        endpoints: node
+            .endpoints
+            .into_iter()
+            .map(|ep| {
+                ep.address
+                    .parse()
+                    .map(|ip: IpAddr| SocketAddr::new(ip, ep.port as u16))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        seen: node.seen_ts,
+        slot: node.slot,
+        encryption: node.supported_encryptions,
     })
 }
 
-async fn cli_ping(client: Client, nodes: Vec<NodeId>) -> anyhow::Result<Vec<GsbPingResponse>> {
-    // This will update sessions ping. We don't display them in this view
-    // but I think it is good place to enforce this.
-    client.ping_sessions().await;
-
-    let nodes = match nodes.is_empty() {
-        true => client.connected_nodes().await,
-        false => nodes.into_iter().map(|id| (id, None)).collect(),
+async fn probes(
+    router: Router,
+    nodes: Vec<NodeId>,
+    choice: Choice,
+    legacy: bool,
+) -> Vec<model::ProbeResult> {
+    let me = router.client.node_id();
+    let peers = if nodes.is_empty() {
+        let mut peers = std::collections::HashMap::new();
+        if choice != Choice::Iroh {
+            for (id, alias) in router.client.connected_nodes().await {
+                if id != NodeId::default() && !router.state.is_local(id) {
+                    peers.insert(id, alias);
+                }
+            }
+        }
+        if choice != Choice::YaRelay {
+            for session in router.sessions() {
+                if !router.state.is_local(session.node_id) {
+                    peers.entry(session.node_id).or_insert(None);
+                }
+            }
+        }
+        let mut peers = peers.into_iter().collect::<Vec<_>>();
+        peers.sort_by_key(|(id, _)| id.into_array());
+        peers
+    } else {
+        nodes.into_iter().map(|id| (id, None)).collect()
     };
-
-    let our_node_id = client.node_id();
-    let ping_timeout = Duration::from_secs(10);
-
-    log::debug!("Ping: Num connected nodes: {}", nodes.len());
-
-    let mut results = join_all(
-        nodes
-            .iter()
-            .map(|(id, _)| {
-                let target_id = *id;
-
-                let udp_future = async move {
-                    let udp_before = Instant::now();
-
-                    ya_net::from(our_node_id)
-                        .to(target_id)
-                        .service_udp(ya_net::DIAGNOSTIC)
+    stream::iter(peers)
+        .map(|(node_id, node_alias)| {
+            let router = router.clone();
+            async move {
+                let mut route = Route {
+                    transport: match choice {
+                        Choice::Auto => "unknown",
+                        Choice::Iroh => "iroh",
+                        Choice::YaRelay => "ya-relay",
+                    }
+                    .into(),
+                    path: "unknown".into(),
+                    ..Default::default()
+                };
+                let limit = Duration::from_secs(10);
+                let reliable = async {
+                    let start = Instant::now();
+                    match tokio::time::timeout(
+                        limit,
+                        router.reliable_ping(node_id, choice, &mut route),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Some(start.elapsed()),
+                        Ok(Err(err)) => {
+                            route.error = Some(err.to_string());
+                            None
+                        }
+                        Err(_) => {
+                            route.error = Some("timeout".into());
+                            None
+                        }
+                    }
+                };
+                let udp = async {
+                    if choice != Choice::Auto && !legacy {
+                        return None;
+                    }
+                    let start = Instant::now();
+                    let result = ya_net::from(me)
+                        .to(node_id)
+                        .service_udp(DIAGNOSTIC)
                         .send(GsbRemotePing {})
-                        .timeout(Some(ping_timeout))
-                        .await???;
-
-                    anyhow::Ok(udp_before.elapsed())
+                        .timeout(Some(limit))
+                        .await;
+                    matches!(result, Ok(Ok(Ok(_)))).then(|| start.elapsed())
+                };
+                let (elapsed, udp_ping) = futures::join!(reliable, udp);
+                let tcp_ping = elapsed.filter(|_| route.transport == "ya-relay");
+                let is_p2p = router.client.is_p2p(node_id).await;
+                model::ProbeResult {
+                    legacy: GsbPingResponse {
+                        node_id,
+                        node_alias,
+                        tcp_ping,
+                        udp_ping,
+                        is_p2p,
+                    },
+                    route,
+                    elapsed_ms: elapsed.map(|d| d.as_secs_f64() * 1000.0),
                 }
-                .map_err(|e| anyhow!("(Udp ping). {e}"));
-
-                let tcp_future = async move {
-                    let tcp_before = Instant::now();
-
-                    ya_net::from(our_node_id)
-                        .to(target_id)
-                        .service(ya_net::DIAGNOSTIC)
-                        .send(GsbRemotePing {})
-                        .timeout(Some(ping_timeout))
-                        .await???;
-
-                    anyhow::Ok(tcp_before.elapsed())
-                }
-                .map_err(|e| anyhow!("(Tcp ping). {e}"));
-
-                futures::future::join(udp_future, tcp_future)
-            })
-            .collect::<Vec<_>>(),
-    )
-    .await
-    .into_iter()
-    .enumerate()
-    .map(|(idx, results)| {
-        if let Err(e) = &results.0 {
-            log::warn!("Failed to ping node: {} {e}", nodes[idx].0);
-        }
-        if let Err(e) = &results.1 {
-            log::warn!("Failed to ping node: {} {e}", nodes[idx].0);
-        }
-
-        let udp_ping = results.0.ok();
-        let tcp_ping = results.1.ok();
-
-        GsbPingResponse {
-            node_id: nodes[idx].0,
-            node_alias: nodes[idx].1,
-            tcp_ping,
-            udp_ping,
-            is_p2p: false, // Updated later
-        }
-    })
-    .collect::<Vec<_>>();
-
-    for result in &mut results {
-        result.is_p2p = client.is_p2p(result.node_id).await;
-    }
-    Ok(results)
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await
 }
 
 #[inline]

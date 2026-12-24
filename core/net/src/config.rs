@@ -49,6 +49,18 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(feature = "iroh")]
+    pub(crate) fn iroh_enabled() -> bool {
+        match std::env::var("YA_NET_IROH_ENABLED").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("true" | "1") => true,
+            Ok("false" | "0") => false,
+            _ => {
+                log::warn!("Invalid YA_NET_IROH_ENABLED setting, disabling Iroh");
+                false
+            }
+        }
+    }
+
     pub fn from_env() -> Result<Config, structopt::clap::Error> {
         // Empty command line arguments, because we want to use ENV fallback
         // or default values if ENV variables are not set.

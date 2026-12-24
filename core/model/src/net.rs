@@ -163,9 +163,166 @@ pub mod local {
         type Error = StatusError;
     }
 
+    /// Local relay configuration, independent of endpoint connectivity and publication.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct IrohRelayStatus {}
+
+    impl RpcMessage for IrohRelayStatus {
+        const ID: &'static str = "IrohRelayStatus";
+        type Item = IrohRelayStatusResponse;
+        type Error = StatusError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohRelayStatusResponse {
+        pub relay_source: IrohRelaySource,
+        pub relay_urls: Vec<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum IrohRelaySource {
+        NotBuilt,
+        Disabled,
+        Pending,
+        GolemDns,
+        Public,
+        Custom,
+    }
+
     #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
     #[serde(rename_all = "camelCase")]
     pub struct Sessions {}
+
+    // New local RPCs leave the RC1 wire format and the remote service untouched.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum TransportChoice {
+        Auto,
+        Iroh,
+        YaRelay,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohStatus {
+        pub endpoint: String,
+        pub endpoint_id: Option<String>,
+        pub relay_source: Option<IrohRelaySource>,
+        pub relay_urls: Vec<String>,
+        pub advertised_relays: Vec<String>,
+        pub publication: String,
+        pub acknowledged_at: Option<String>,
+        pub acknowledgement_age_ms: Option<u64>,
+        pub last_error: Option<String>,
+        pub retry_after_ms: Option<u64>,
+        pub connections: usize,
+        pub active_streams: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inbound: Option<IrohPoolStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub outbound: Option<IrohPoolStatus>,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohPoolStatus {
+        pub connections: usize,
+        pub draining: usize,
+        pub max_connections: usize,
+        pub high_water_mark: usize,
+        pub handshakes: usize,
+        pub max_handshakes: usize,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PeerTicket {
+        pub status: String,
+        pub endpoint_id: Option<String>,
+        pub relay_urls: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IrohSession {
+        pub local_id: NodeId,
+        #[serde(default)]
+        pub local_ids: Vec<NodeId>,
+        #[serde(default)]
+        pub remote_ids: Vec<NodeId>,
+        pub node_id: NodeId,
+        pub default_id: NodeId,
+        pub endpoint_id: String,
+        #[serde(default)]
+        pub direction: String,
+        #[serde(default)]
+        pub draining: bool,
+        pub path: String,
+        pub age_ms: u64,
+        pub active_streams: usize,
+        pub sent_bytes: u64,
+        pub received_bytes: u64,
+        pub rtt_ms: Option<f64>,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Route {
+        pub transport: String,
+        pub path: String,
+        pub setup_ms: f64,
+        pub reused: bool,
+        pub fallback_reason: Option<String>,
+        pub error: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RouteSnapshot {
+        pub local_id: NodeId,
+        pub node_id: NodeId,
+        pub channel: String,
+        pub direction: String,
+        pub diagnostic: bool,
+        pub decided_at: String,
+        pub active_rpcs: usize,
+        pub current_path: Option<String>,
+        pub decision: Route,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct ProbeResult {
+        pub legacy: GsbPingResponse,
+        pub route: Route,
+        pub elapsed_ms: Option<f64>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct PreparedRoute {
+        pub route: Route,
+        pub node: Option<FindNodeResponse>,
+    }
+
+    macro_rules! net_rpc {
+        ($name:ident { $($field:ident: $ty:ty),* } => $result:ty) => {
+            #[derive(Clone, Debug, Serialize, Deserialize)]
+            pub struct $name { $(pub $field: $ty),* }
+            impl RpcMessage for $name {
+                const ID: &'static str = stringify!($name);
+                type Item = $result;
+                type Error = StatusError;
+            }
+        };
+    }
+
+    net_rpc!(TransportStatus {} => IrohStatus);
+    net_rpc!(TransportSessions {} => Vec<IrohSession>);
+    net_rpc!(TransportRoutes { node: Option<NodeId> } => Vec<RouteSnapshot>);
+    net_rpc!(TransportFind { node: NodeId } => PeerTicket);
+    net_rpc!(TransportPing { node: Option<NodeId>, transport: TransportChoice } => Vec<ProbeResult>);
+    net_rpc!(TransportConnect { node: NodeId, transport: TransportChoice } => PreparedRoute);
 
     impl RpcMessage for Sessions {
         const ID: &'static str = "Sessions";

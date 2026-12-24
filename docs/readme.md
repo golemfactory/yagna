@@ -16,6 +16,8 @@
     - Payments
       - [Payment Driver](./../core/payment-driver/erc20/Readme.md) 
     - Net
+      - [Iroh transport](./yagna/iroh-transport.md)
+      - [Network CLI](./yagna/iroh-cli.md)
     - GSB
     - VPN
   - Runtimes

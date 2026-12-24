@@ -417,7 +417,11 @@ impl Discovery {
         let new_offer_ids = if !unknown_offer_ids.is_empty() {
             let start_remote = Instant::now();
             let offers = self
-                .get_remote_offers(caller.to_string(), unknown_offer_ids, 3)
+                .get_remote_offers(
+                    caller.to_string(),
+                    unknown_offer_ids,
+                    self.inner.config.retrieve_offers_timeout,
+                )
                 .await
                 .map_err(|e| {
                     self.inner.ban_cache.ban_node(caller);
