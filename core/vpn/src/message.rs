@@ -3,13 +3,9 @@ use actix::{Message, Recipient};
 use futures::channel::mpsc;
 use std::net::IpAddr;
 use ya_client_model::net::*;
-use ya_utils_networking::vpn::{
-    stack::{
-        connection::{Connection, ConnectionMeta},
-        EgressEvent, IngressEvent,
-    },
-    Protocol, SocketDesc,
-};
+use ya_utils_networking::vpn::{stack::EgressEvent, Protocol};
+
+use crate::stack::{Connection, ConnectionMeta};
 
 #[derive(Debug, Message)]
 #[rtype(result = "Result<Vec<Address>>")]
@@ -62,7 +58,7 @@ pub struct ConnectRaw {
 #[derive(Debug, Message)]
 #[rtype(result = "Result<()>")]
 pub struct DisconnectTcp {
-    pub desc: SocketDesc,
+    pub desc: ConnectionMeta,
     pub reason: DisconnectReason,
 }
 
@@ -107,12 +103,6 @@ impl std::fmt::Display for DisconnectReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self)
     }
-}
-
-#[derive(Debug, Message)]
-#[rtype(result = "Result<()>")]
-pub struct Ingress {
-    pub event: IngressEvent,
 }
 
 #[derive(Debug, Message)]

@@ -2,6 +2,7 @@
 
 use crate::message::*;
 use crate::network::{Vpn, VpnSupervisor};
+use crate::stack::ConnectionMeta;
 use actix::prelude::*;
 use actix_web::{web, HttpRequest, HttpResponse, Responder, ResponseError};
 use actix_web_actors::ws;
@@ -17,7 +18,6 @@ use std::time::{Duration, Instant};
 use ya_client_model::net::*;
 use ya_client_model::{ErrorMessage, NodeId};
 use ya_service_api_web::middleware::Identity;
-use ya_utils_networking::vpn::stack::connection::ConnectionMeta;
 use ya_utils_networking::vpn::{Error as VpnError, Protocol};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -298,6 +298,8 @@ impl Actor for VpnWebSocket {
 
     fn stopped(&mut self, _: &mut Self::Context) {
         log::info!("VPN WebSocket: VPN {} connection stopped", self.network_id);
+        // Open: the TCP connection is not closed here. As before, it stays
+        // until the VM sends data or closes it.
     }
 }
 

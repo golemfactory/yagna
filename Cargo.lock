@@ -3769,6 +3769,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3859,10 +3868,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
 dependencies = [
  "atomic-polyfill",
- "hash32",
+ "hash32 0.2.1",
  "rustc_version",
  "serde",
  "spin 0.9.9",
+ "stable_deref_trait",
+]
+
+[[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32 0.3.1",
  "stable_deref_trait",
 ]
 
@@ -6704,7 +6723,7 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
- "heapless",
+ "heapless 0.7.17",
  "postcard-derive",
  "serde",
 ]
@@ -8720,9 +8739,23 @@ dependencies = [
  "byteorder",
  "cfg-if 1.0.3",
  "defmt 0.3.100",
- "heapless",
+ "heapless 0.7.17",
  "libc",
  "log",
+ "managed",
+]
+
+[[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if 1.0.3",
+ "defmt 1.0.1",
+ "heapless 0.9.4",
  "managed",
 ]
 
@@ -12236,7 +12269,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "rand 0.8.8",
- "smoltcp",
+ "smoltcp 0.10.0",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
@@ -12721,6 +12754,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3 0.8.2",
+ "smoltcp 0.14.0",
  "structopt",
  "thiserror 1.0.69",
  "tokio",
@@ -12737,7 +12771,6 @@ dependencies = [
  "ya-service-api-interfaces",
  "ya-service-api-web",
  "ya-service-bus",
- "ya-smoltcp",
  "ya-utils-networking",
 ]
 

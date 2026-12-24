@@ -31,9 +31,22 @@ mime.workspace = true
 rand = "0.7.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-smoltcp = { package = "ya-smoltcp", version = "0.1" }
+# The requestor's TCP stack: smoltcp as released, with only what the VPN uses.
+# The interface holds up to 8 addresses and a neighbour per node (up to 1024).
+# No congestion control is built in: the send budget paces the peers.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "std",
+    "async",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "auto-icmp-echo-reply",
+    "iface-max-addr-count-8",
+    "iface-neighbor-cache-count-1024",
+] }
 thiserror = "1.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["sync", "time"] }
 tokio-stream = "0.1.6"
 uuid = { version = "0.8", features = ["v4"] }
 
