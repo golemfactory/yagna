@@ -41,6 +41,9 @@ jobs:
       - name: Validate workflows
         run: mise run ci:workflows
 
+      - name: Check Packslip package variants
+        run: python3 .github/scripts/test_packslip_manifest.py
+
       - name: Check formatting
         run: mise run ci:fmt
 
