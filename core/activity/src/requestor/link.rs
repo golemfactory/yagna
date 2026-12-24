@@ -17,7 +17,7 @@ pub(crate) async fn send<T: RpcMessage + Unpin>(
             Ok(reply) => return Ok(reply),
             // Open: an `Exec` that reached the ExeUnit before the link failed
             // runs, but its repetition below is refused ("already exists").
-            Err(e) => log::debug!("Activity {activity_id}: {e}, calling through the provider"),
+            Err(e) => log::warn!("Activity {activity_id}: {e}, calling through the provider"),
         }
     }
     present.call(msg).await
@@ -123,8 +123,9 @@ mod direct {
                     *link = Some(conn);
                 }
             }
-            Ok(Err(e)) => log::debug!("Activity {activity_id}: no link to the ExeUnit: {e}"),
-            Err(_) => log::debug!("Activity {activity_id}: no link to the ExeUnit: timeout"),
+            // Not at debug: a release build of yagna has no debug lines.
+            Ok(Err(e)) => log::info!("Activity {activity_id}: no link to the ExeUnit: {e}"),
+            Err(_) => log::info!("Activity {activity_id}: no link to the ExeUnit: timeout"),
         }
     }
 }
