@@ -45,6 +45,9 @@ pub struct DiscoveryConfig {
     pub bcast_tile_time_margin: Duration,
     #[structopt(env, parse(try_from_str = humantime::parse_duration), default_value = "300s")]
     pub bcast_node_ban_timeout: Duration,
+    /// Time to retrieve unknown offers after a broadcast, including route setup.
+    #[structopt(env = "MARKET_RETRIEVE_OFFERS_TIMEOUT", parse(try_from_str = humantime::parse_duration), default_value = "5s")]
+    pub retrieve_offers_timeout: Duration,
 }
 
 #[derive(StructOpt, Clone)]
@@ -89,6 +92,15 @@ fn parse_chrono_duration(s: &str) -> Result<chrono::Duration, anyhow::Error> {
 #[cfg(test)]
 mod test {
     use super::Config;
+
+    #[test]
+    fn default_retrieve_offers_timeout_leaves_time_for_relay_fallback() {
+        let c = Config::from_env().unwrap();
+        assert_eq!(
+            c.discovery.retrieve_offers_timeout,
+            std::time::Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn test_default_structopt_subscription_ttl() {

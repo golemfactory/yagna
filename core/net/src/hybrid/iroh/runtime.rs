@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ::iroh::{
@@ -10,7 +9,7 @@ use ::iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, Watcher,
 };
 use anyhow::{ensure, Result};
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use ya_core_model::{
@@ -31,6 +30,8 @@ use super::{
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
+// Reserve time for relay fallback within short application deadlines.
+const AUTO_SETUP: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Pending {
@@ -64,6 +65,46 @@ struct DialFailure {
     reason: &'static str,
 }
 
+#[derive(Default)]
+struct Failures(HashMap<NodeId, DialFailure>);
+
+impl Failures {
+    fn check(&self, id: NodeId) -> Result<(), &'static str> {
+        if let Some(f) = self.0.get(&id).filter(|f| f.retry > Instant::now()) {
+            metrics::counter!("net.iroh.backoff", 1);
+            return Err(f.reason);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, peer: NodeId, reason: &'static str, limit: usize) {
+        let now = Instant::now();
+        let attempts = self
+            .0
+            .get(&peer)
+            .filter(|f| now.saturating_duration_since(f.retry) < Duration::from_secs(60))
+            .map_or(1, |f| (f.attempts + 1).min(5));
+        if self.0.len() >= limit && !self.0.contains_key(&peer) {
+            // Evict the earliest retry, always preferring an expired entry.
+            if let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, f)| f.retry) {
+                self.0.remove(&oldest);
+            }
+        }
+        let wait = Duration::from_secs(1 << attempts)
+            + Duration::from_millis(rand::random::<u64>() % 1000);
+        self.0.insert(
+            peer,
+            DialFailure {
+                retry: now + wait,
+                attempts,
+                reason,
+            },
+        );
+    }
+}
+
+type DialGate = Rc<Mutex<Option<&'static str>>>;
+
 #[derive(Clone)]
 pub(crate) struct Runtime(Rc<Inner>);
 
@@ -86,15 +127,14 @@ struct Inner {
     worker: RefCell<Option<JoinHandle<()>>>,
     lookup: tickets::Cache,
     sessions: RefCell<Pool>,
-    failed: RefCell<HashMap<NodeId, DialFailure>>,
+    failed: RefCell<Failures>,
     disconnected: RefCell<HashMap<NodeId, Instant>>,
     pending: RefCell<Pending>,
-    dialing: RefCell<HashMap<EndpointId, Rc<Mutex<()>>>>,
+    dialing: RefCell<HashMap<EndpointId, DialGate>>,
     settings: Settings,
     inbound: Budget,
     outbound: Budget,
-    reads: Arc<Semaphore>,
-    writes: Arc<Semaphore>,
+    buffers: rpc::Buffers,
 }
 
 impl Runtime {
@@ -128,7 +168,7 @@ impl Runtime {
             changed: watch::channel(0).0,
             stopped: Cell::new(false),
             worker: Default::default(),
-            lookup: Default::default(),
+            lookup: tickets::Cache::new(settings.outbound.max),
             sessions: Default::default(),
             failed: Default::default(),
             disconnected: Default::default(),
@@ -137,8 +177,7 @@ impl Runtime {
             inbound: Budget::new(settings.inbound),
             outbound: Budget::new(settings.outbound),
             settings,
-            reads: Arc::new(Semaphore::new(32)),
-            writes: Arc::new(Semaphore::new(32)),
+            buffers: rpc::Buffers::new(rpc::BUFFER_BYTES),
         }))
     }
 
@@ -171,7 +210,7 @@ impl Runtime {
         inner.generation.set(inner.generation.get() + 1);
         inner.lookup.clear();
         inner.local.take();
-        inner.failed.borrow_mut().clear();
+        inner.failed.take();
         inner.pending.take();
         inner.retry.set(None);
         inner.dialing.borrow_mut().clear();
@@ -348,7 +387,7 @@ impl Runtime {
                     .max_concurrent_uni_streams(1u32.into())
                     .datagram_receive_buffer_size(None)
                     .datagram_send_buffer_size(0)
-                    .stream_receive_window((512u32 * 1024).into())
+                    .stream_receive_window((1024u32 * 1024).into())
                     .receive_window((4u32 * 1024 * 1024).into())
                     .send_window(4 * 1024 * 1024)
                     .build();
@@ -387,7 +426,7 @@ impl Runtime {
             };
             let retry = tokio::select! {
                 _=changed.changed()=>false,
-                _=pools.changed()=>false,
+                Ok(())=pools.changed()=>false,
                 _=online=>true,
             };
             self.invalidate();
@@ -400,7 +439,7 @@ impl Runtime {
             if retry && !inner.stopped.get() {
                 let wait = Duration::from_millis(delay * 1000 + rand::random::<u64>() % 1000);
                 inner.retry.set(Some(Instant::now() + wait));
-                tokio::select! {_=sleep(wait)=>{},_=changed.changed()=>{},_=pools.changed()=>{}}
+                tokio::select! {_=sleep(wait)=>{},_=changed.changed()=>{},Ok(())=pools.changed()=>{}}
                 inner.retry.set(None);
                 delay = (delay * 2).min(60);
             }
@@ -573,7 +612,7 @@ impl Runtime {
         for id in &peers {
             cancelled.insert(*id, Instant::now());
             self.0.lookup.forget(*id);
-            self.0.failed.borrow_mut().remove(id);
+            self.0.failed.borrow_mut().0.remove(id);
         }
         peers
     }
@@ -601,18 +640,18 @@ impl Runtime {
             // No unverified request can evict a peer or consume outbound capacity.
             let Ok(handshake) = self.0.inbound.handshakes.clone().try_acquire_owned() else {
                 metrics::counter!("net.iroh.inbound_handshake_limit", 1);
-                incoming.ignore();
+                incoming.refuse();
                 continue;
             };
             let Ok(slot) = self.0.inbound.reserve() else {
                 metrics::counter!("net.iroh.inbound_connection_limit", 1);
-                incoming.ignore();
+                incoming.refuse();
                 continue;
             };
             let start = Instant::now();
             if !self.0.pending.borrow_mut().start(endpoint_id, start) {
                 metrics::counter!("net.iroh.inbound_cooldown", 1);
-                incoming.ignore();
+                incoming.refuse();
                 continue;
             }
             let this = self.clone();
@@ -685,7 +724,7 @@ impl Runtime {
                 .all(|id| !self.disconnected(*id, start)),
             "disconnected"
         );
-        let session = Session::new(conn, verified, outgoing.is_some());
+        let session = Session::new(conn, verified, outgoing.is_some(), self.0.buffers.clone());
         let selected = self
             .0
             .sessions
@@ -693,13 +732,7 @@ impl Runtime {
             .install(session.clone(), slot, lease);
         let this = self.clone();
         tokio::task::spawn_local(async move {
-            rpc::serve(
-                session.clone(),
-                this.0.state.clone(),
-                this.0.book.clone(),
-                this.0.reads.clone(),
-            )
-            .await;
+            rpc::serve(session.clone(), this.0.state.clone(), this.0.book.clone()).await;
             session.conn.close(0u32.into(), b"session ended");
             this.0
                 .sessions
@@ -714,7 +747,12 @@ impl Runtime {
         self.0.sessions.borrow().get(key)
     }
 
-    async fn dial(&self, key: Pair, ep: Endpoint) -> Result<Rc<Session>, &'static str> {
+    async fn dial(
+        &self,
+        key: Pair,
+        ep: Endpoint,
+        deadline: tokio::time::Instant,
+    ) -> Result<Rc<Session>, &'static str> {
         let start = Instant::now();
         let generation = self.0.generation.get();
         if let Some(existing) = self.session(key) {
@@ -742,7 +780,25 @@ impl Runtime {
             dialing.retain(|_, gate| Rc::strong_count(gate) > 1);
             dialing.entry(id).or_default().clone()
         };
-        let _turn = gate.lock().await;
+        let mut previous = tokio::time::timeout_at(deadline, gate.lock())
+            .await
+            .map_err(|_| "handshake-limit")?;
+        if !self.allowed(generation, key.0) || self.disconnected(key.1, start) {
+            return Err("invalid-target");
+        }
+        if let Some(session) = self.session(key) {
+            return Ok(session);
+        }
+        self.0.failed.borrow().check(key.1)?;
+        if let Some(reason) = *previous {
+            return Err(reason);
+        }
+        // Only the leader for this endpoint consumes handshake capacity. Alias
+        // waiters reuse its result without blocking unrelated endpoints.
+        let _handshake = tokio::time::timeout_at(deadline, self.0.outbound.handshakes.acquire())
+            .await
+            .map_err(|_| "handshake-limit")?
+            .map_err(|_| "handshake-limit")?;
         if !self.allowed(generation, key.0) || self.disconnected(key.1, start) {
             return Err("invalid-target");
         }
@@ -750,67 +806,64 @@ impl Runtime {
             return Ok(session);
         }
         let slot = self.0.outbound.reserve()?;
-        let conn = ep
-            .connect(addr, auth::ALPN)
+        let connect = async {
+            let conn = ep
+                .connect(addr, auth::ALPN)
+                .await
+                .map_err(|_| "dial-failed")?;
+            if conn.remote_id() != id {
+                return Err("endpoint-mismatch");
+            }
+            self.establish(
+                conn,
+                ep.id(),
+                generation,
+                start,
+                Some((key.0, key.1, published)),
+                slot,
+            )
             .await
-            .map_err(|_| "dial-failed")?;
-        if conn.remote_id() != id {
-            return Err("endpoint-mismatch");
+            .map_err(|_| "auth-failed")
+        };
+        let result = tokio::time::timeout_at(deadline, connect)
+            .await
+            .unwrap_or(Err("dial-timeout"));
+        if matches!(
+            result,
+            Err("dial-failed" | "dial-timeout" | "endpoint-mismatch")
+        ) {
+            *previous = result.as_ref().err().copied();
         }
-        self.establish(
-            conn,
-            ep.id(),
-            generation,
-            start,
-            Some((key.0, key.1, published)),
-            slot,
-        )
-        .await
-        .map_err(|_| "auth-failed")
+        result
     }
 
     pub async fn prepare(
         &self,
         key: Pair,
-        open: bool,
+        frame_size: Option<usize>,
+        auto: bool,
     ) -> Result<(&'static str, bool, Option<rpc::RpcStream>), &'static str> {
         let generation = self.0.generation.get();
         if !self.allowed(generation, key.0) || self.0.local.borrow().is_none() {
             return Err("local-identity-unavailable");
         }
-        let deadline = tokio::time::Instant::now() + HANDSHAKE;
+        let deadline = tokio::time::Instant::now() + if auto { AUTO_SETUP } else { HANDSHAKE };
         let (session, reused) = if let Some(s) = self.session(key) {
             (s, true)
         } else {
-            if let Some(failure) = self
-                .0
-                .failed
-                .borrow()
-                .get(&key.1)
-                .filter(|f| f.retry > Instant::now())
-            {
-                metrics::counter!("net.iroh.backoff", 1);
-                return Err(failure.reason);
-            }
-            // Waiting for our own capacity is not a remote failure. Keep the
-            // queue and actual dial within a single deadline.
-            let _handshake =
-                tokio::time::timeout_at(deadline, self.0.outbound.handshakes.acquire())
-                    .await
-                    .map_err(|_| "handshake-limit")?
-                    .map_err(|_| "handshake-limit")?;
+            self.0.failed.borrow().check(key.1)?;
             let ep = self
                 .0
                 .endpoint
                 .borrow()
                 .clone()
                 .ok_or("endpoint-unavailable")?;
-            let dial = tokio::time::timeout_at(deadline, self.dial(key, ep))
+            let dial = tokio::time::timeout_at(deadline, self.dial(key, ep, deadline))
                 .await
                 .unwrap_or(Err("dial-timeout"));
             match dial {
                 Ok(s) => {
-                    self.0.failed.borrow_mut().remove(&key.1);
+                    self.0.failed.borrow_mut().0.remove(&key.1);
                     (s, false)
                 }
                 Err(reason) => {
@@ -827,20 +880,8 @@ impl Runtime {
                     {
                         self.0.lookup.forget(key.1);
                         let mut failed = self.0.failed.borrow_mut();
-                        failed.retain(|_, f| f.retry.elapsed() < Duration::from_secs(60));
-                        if failed.len() < 256 || failed.contains_key(&key.1) {
-                            let attempts =
-                                failed.get(&key.1).map_or(1, |f| (f.attempts + 1).min(5));
-                            let wait = Duration::from_secs(1 << attempts)
-                                + Duration::from_millis(rand::random::<u64>() % 1000);
-                            failed.insert(
-                                key.1,
-                                DialFailure {
-                                    retry: Instant::now() + wait,
-                                    attempts,
-                                    reason,
-                                },
-                            );
+                        if failed.check(key.1).is_ok() {
+                            failed.record(key.1, reason, self.0.lookup.limit);
                         }
                     }
                     return Err(reason);
@@ -848,8 +889,8 @@ impl Runtime {
             }
         };
         session.idle_since.set(Instant::now());
-        let stream = if open {
-            let open = session.open(key, self.0.writes.clone());
+        let stream = if let Some(bytes) = frame_size {
+            let open = session.open(key, bytes);
             Some(
                 tokio::time::timeout_at(deadline, open)
                     .await
@@ -866,6 +907,24 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backoff_replaces_expired_peers_first_and_admits_new_failures() {
+        let mut failed = Failures::default();
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| NodeId::from([n; 20]));
+        failed.record(a, "timeout", 2);
+        failed.record(b, "timeout", 2);
+        failed.0.get_mut(&b).unwrap().retry = Instant::now();
+        failed.record(c, "timeout", 2);
+        assert!(failed.check(a).is_err());
+        assert!(!failed.0.contains_key(&b));
+        assert!(failed.check(c).is_err());
+        failed.record(d, "timeout", 2);
+        assert!(failed.check(d).is_err());
+        assert_eq!(failed.0.len(), 2);
+        assert_eq!(tickets::Cache::new(1).limit, 1024);
+        assert_eq!(tickets::Cache::new(8192).limit, 8192);
+    }
+
     #[test]
     fn failed_endpoints_cannot_exclude_new_callers_or_evict_live_handshakes() {
         let mut pending = Pending::default();

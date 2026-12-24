@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use futures::{channel::mpsc, StreamExt};
+use futures::StreamExt;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use ya_core_model::{
@@ -31,8 +31,10 @@ use super::{
 type Pair = (NodeId, NodeId);
 type Key = (NodeId, NodeId, TransportType);
 
+type UdpSamples = HashMap<(Pair, bool), Instant>;
+
 #[derive(Default, Clone)]
-pub(super) struct RouteBook(Rc<RefCell<VecDeque<TrackedRoute>>>);
+pub(super) struct RouteBook(Rc<RefCell<VecDeque<TrackedRoute>>>, Rc<RefCell<UdpSamples>>);
 type TrackedRoute = (RouteSnapshot, Rc<Cell<usize>>);
 pub(super) struct Active(Rc<Cell<usize>>);
 impl Drop for Active {
@@ -101,7 +103,29 @@ impl RouteBook {
         )
     }
 
+    // UDP pushes can arrive in large bursts. Sample decisions once per second
+    // and let the diagnostics command perform the path lookup.
+    pub fn sample_udp(&self, pair: Pair, incoming: bool) -> bool {
+        let now = Instant::now();
+        let mut samples = self.1.borrow_mut();
+        let key = (pair, incoming);
+        if samples.get(&key).is_some_and(|until| *until > now) {
+            return false;
+        }
+        if samples.len() >= 512 {
+            samples.retain(|_, until| *until > now);
+            if samples.len() >= 512 {
+                return false;
+            }
+        }
+        samples.insert(key, now + Duration::from_secs(1));
+        true
+    }
+
     fn clear(&self, peers: &HashSet<NodeId>) {
+        self.1
+            .borrow_mut()
+            .retain(|((_, id), _), _| !peers.contains(id));
         self.0
             .borrow_mut()
             .retain(|(r, _)| !peers.contains(&r.node_id));
@@ -115,6 +139,88 @@ struct Admission {
     disconnect: Notify,
 }
 
+const QUEUED_BYTES: usize = 64 * 1024 * 1024;
+
+struct ChannelQueue {
+    routes: RefCell<HashMap<Pair, Rc<Admission>>>,
+    bytes: Arc<Semaphore>,
+}
+
+impl ChannelQueue {
+    fn new() -> Self {
+        Self {
+            routes: Default::default(),
+            bytes: Arc::new(Semaphore::new(QUEUED_BYTES)),
+        }
+    }
+
+    fn admit(
+        &self,
+        key: Key,
+        max_routes: usize,
+        size: usize,
+    ) -> Result<(Rc<Admission>, OwnedSemaphorePermit)> {
+        let pair = (key.0, key.1);
+        let mut routes = self.routes.borrow_mut();
+        if routes.len() >= max_routes && !routes.contains_key(&pair) {
+            routes.retain(|_, gate| Rc::strong_count(gate) > 1);
+            ensure!(routes.len() < max_routes, "too many pending routes");
+        }
+        let gate = routes.entry(pair).or_default();
+        let charge = if key.2 == TransportType::Reliable {
+            ensure!(Rc::strong_count(gate) <= 64, "route queue full");
+            size
+        } else {
+            // Account for small datagrams and transfer requests including task overhead.
+            size.max(1024)
+        };
+        let budget = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(charge)?)
+            .context("network send queue full")?;
+        Ok((gate.clone(), budget))
+    }
+}
+
+struct Queues {
+    reliable: ChannelQueue,
+    transfer: ChannelQueue,
+    udp: ChannelQueue,
+}
+
+impl Queues {
+    fn new() -> Self {
+        Self {
+            reliable: ChannelQueue::new(),
+            transfer: ChannelQueue::new(),
+            udp: ChannelQueue::new(),
+        }
+    }
+
+    fn channel(&self, channel: TransportType) -> &ChannelQueue {
+        match channel {
+            TransportType::Reliable => &self.reliable,
+            TransportType::Transfer => &self.transfer,
+            TransportType::Unreliable => &self.udp,
+        }
+    }
+
+    fn cancel(&self, peers: &HashSet<NodeId>) {
+        for queue in [&self.reliable, &self.transfer, &self.udp] {
+            queue.routes.borrow_mut().retain(|(_, id), gate| {
+                if peers.contains(id) {
+                    gate.cancelled.set(true);
+                    gate.disconnect.notify_waiters();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Router {
     pub client: Client,
@@ -122,9 +228,8 @@ pub(super) struct Router {
     pub book: RouteBook,
     #[cfg(feature = "iroh")]
     pub iroh: Option<super::iroh::Runtime>,
-    queues: Rc<RefCell<HashMap<Key, Rc<Admission>>>>,
+    queues: Rc<Queues>,
     max_queues: usize,
-    queued_bytes: Arc<Semaphore>,
 }
 
 pub(super) struct Frame {
@@ -166,8 +271,7 @@ impl Router {
             state,
             #[cfg(feature = "iroh")]
             iroh,
-            queues: Default::default(),
-            queued_bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
+            queues: Rc::new(Queues::new()),
         }
     }
 
@@ -270,15 +374,7 @@ impl Router {
             .unwrap_or_else(|| HashSet::from([peer]));
         #[cfg(not(feature = "iroh"))]
         let peers = HashSet::from([peer]);
-        self.queues.borrow_mut().retain(|(_, id, _), gate| {
-            if peers.contains(id) {
-                gate.cancelled.set(true);
-                gate.disconnect.notify_waiters();
-                false
-            } else {
-                true
-            }
-        });
+        self.queues.cancel(&peers);
         self.book.clear(&peers);
         self.state.cancel_requests(&peers);
         // The relay client also cancels initialization for a pending session.
@@ -289,17 +385,6 @@ impl Router {
             }
         }
         result
-    }
-
-    fn queue(&self, key: Key) -> Result<Rc<Admission>> {
-        let mut queues = self.queues.borrow_mut();
-        if queues.len() >= self.max_queues && !queues.contains_key(&key) {
-            queues.retain(|_, g| Rc::strong_count(g) > 1);
-            ensure!(queues.len() < self.max_queues, "too many pending routes");
-        }
-        let gate = queues.entry(key).or_default();
-        ensure!(Rc::strong_count(gate) <= 64, "route queue full");
-        Ok(gate.clone())
     }
 
     async fn prepare(
@@ -318,7 +403,14 @@ impl Router {
                 if frame.is_some_and(|f| f.bytes.len() > super::iroh::MAX_FRAME) {
                     "oversized-request"
                 } else {
-                    match runtime.prepare((caller, peer), frame.is_some()).await {
+                    match runtime
+                        .prepare(
+                            (caller, peer),
+                            frame.map(|f| f.bytes.len()),
+                            choice == Choice::Auto,
+                        )
+                        .await
+                    {
                         Ok((path, reused, stream)) => {
                             route.transport = "iroh".into();
                             route.path = path.into();
@@ -382,15 +474,12 @@ impl Router {
         diagnostic: bool,
         frame: Option<Frame>,
     ) -> impl std::future::Future<Output = Result<Route>> + 'static {
-        let admitted = self.queue(key).and_then(|gate| {
-            let bytes = u32::try_from(frame.as_ref().map_or(0, |f| f.bytes.len()))?;
-            let budget = self
-                .queued_bytes
-                .clone()
-                .try_acquire_many_owned(bytes)
-                .context("network send queue full")?;
-            Ok((gate, budget, frame))
-        });
+        let size = frame.as_ref().map_or(0, |f| f.bytes.len());
+        let admitted = self
+            .queues
+            .channel(key.2)
+            .admit(key, self.max_queues, size)
+            .map(|(gate, budget)| (gate, budget, frame));
         let router = self.clone();
         async move {
             let (gate, budget, frame) = admitted?;
@@ -409,7 +498,12 @@ impl Router {
         frame: Option<Frame>,
         _budget: OwnedSemaphorePermit,
     ) -> Result<Route> {
-        let turn = gate.fifo.lock().await;
+        let udp = key.2 == TransportType::Unreliable;
+        let turn = if udp {
+            None
+        } else {
+            Some(gate.fifo.lock().await)
+        };
         ensure!(!gate.cancelled.get(), "peer disconnected");
         let (mut route, prepared) = tokio::select! {
             _ = gate.disconnect.notified() => bail!("peer disconnected"),
@@ -418,6 +512,30 @@ impl Router {
         };
         ensure!(!gate.cancelled.get(), "peer disconnected");
         let (local, peer, channel) = key;
+        // A UDP push has no pending reply. Skip the route book entirely
+        // between samples and never query is_p2p on this packet path.
+        if udp && !diagnostic && frame.as_ref().is_some_and(|f| f.reply.is_none()) {
+            let mut sender = match prepared {
+                Prepared::Relay(sender) => sender,
+                #[cfg(feature = "iroh")]
+                Prepared::Iroh(_) => bail!("unexpected UDP transport"),
+            };
+            let packet = frame.context("missing datagram")?;
+            sender
+                .send(packet.bytes.into())
+                .await
+                .map_err(|e| anyhow::anyhow!("relay send failed: {e}"))?;
+            if self.book.sample_udp((local, peer), false) {
+                self.book.record(
+                    (local, peer),
+                    channel_name(channel),
+                    "outgoing",
+                    false,
+                    route.clone(),
+                );
+            }
+            return Ok(route);
+        }
         let active = self.book.record(
             (local, peer),
             channel_name(channel),
@@ -442,7 +560,7 @@ impl Router {
                     self.state.remove_request(&frame.id);
                     bail!("relay send failed: {e}");
                 }
-                if !diagnostic && !gate.cancelled.get() {
+                if !udp && !diagnostic && !gate.cancelled.get() {
                     route.path = self.relay_path(peer).await.into();
                     // The per-route lock still protects this decision. The completed
                     // send is evidence of a live path even for a cached sender.
@@ -465,12 +583,9 @@ impl Router {
                     let _active = active;
                     let reply = frame.reply.clone();
                     let cancelled = async {
-                        if let Some(tx) = &reply {
-                            while !tx.is_closed() {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        } else {
-                            std::future::pending::<()>().await;
+                        match &reply {
+                            Some(tx) => tx.closed().await,
+                            None => std::future::pending::<()>().await,
                         }
                     };
                     let result = tokio::select! {
@@ -530,7 +645,7 @@ impl Router {
             serialization::to_vec(&GsbRemotePing {})?,
             false,
         )?;
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = service::bus_channel();
         let frame = Frame {
             id,
             bytes,
@@ -557,6 +672,41 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn udp_and_transfer_bursts_leave_reliable_capacity_available() {
+        let queues = Queues::new();
+        let local = NodeId::from([1; 20]);
+        let peer = NodeId::from([2; 20]);
+        for channel in [TransportType::Unreliable, TransportType::Transfer] {
+            let queue = queues.channel(channel);
+            let held: Vec<_> = (0..128)
+                .map(|_| queue.admit((local, peer, channel), 1, 100).unwrap())
+                .collect();
+            assert_eq!(queue.bytes.available_permits(), QUEUED_BYTES - 128 * 1024);
+            drop(held);
+        }
+        let _full = queues
+            .transfer
+            .admit((local, peer, TransportType::Transfer), 1, QUEUED_BYTES)
+            .unwrap();
+        assert!(queues
+            .transfer
+            .admit((local, peer, TransportType::Transfer), 1, 1)
+            .is_err());
+        let key = (local, peer, TransportType::Reliable);
+        let held: Vec<_> = (0..64)
+            .map(|_| queues.reliable.admit(key, 1, 32).unwrap())
+            .collect();
+        assert!(queues.reliable.admit(key, 1, 32).is_err());
+        queues.cancel(&HashSet::from([peer]));
+        assert!(held[0].0.cancelled.get());
+        assert!(queues.reliable.admit(key, 1, 32).is_ok());
+        let book = RouteBook::default();
+        assert!(book.sample_udp((local, peer), true));
+        assert!(!book.sample_udp((local, peer), true));
+        assert!(book.sample_udp((local, peer), false));
+    }
+
     #[test]
     fn diagnostic_does_not_replace_normal_decision() {
         let book = RouteBook::default();

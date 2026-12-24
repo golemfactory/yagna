@@ -12,6 +12,12 @@ separate work.
 
 ## Relay selection
 
+Set `YA_NET_IROH_RELAY_URLS` to a comma-separated list of trusted HTTPS
+origins to override discovery. The daemon uses only those relays, even
+if all of them are unreachable. An empty list or an invalid entry disables
+Iroh. The daemon rejects credentials, queries, fragments and non-root paths.
+TLS certificate checks still apply. The setting affects only the Iroh pool.
+
 The [hybrid daemon](../../core/net/src/hybrid/service.rs) starts one
 [background lookup](../../core/net/src/hybrid/iroh.rs) by default. It queries
 `_iroh_relay._tcp.dev.golem.network` using the [Yagna resolver](../../utils/networking/src/resolver.rs).
@@ -329,9 +335,11 @@ connection via an Iroh relay still uses QUIC and the same Golem proofs.
 
 On a new eligible route, reuse a live authenticated connection first.
 Otherwise share one pending `find_alternative_addresses(target)`
-lookup per requested ID, including aliases. Bound the cache by size and
-expiry. Cache positive results briefly, negative results for a shorter
-interval and failures with capped exponential backoff and jitter. Invalidate
+lookup per requested ID, including aliases. The lookup and failure caches
+each hold up to the larger of 1024 and the outbound connection limit.
+Evict expired retries first under pressure. Cache valid addresses for
+30 seconds and absent tickets for five seconds. Apply capped exponential
+backoff and jitter to failed dials. Invalidate
 on identity or network changes. A failed dial evicts the stale address
 without clearing the failure backoff.
 
@@ -377,9 +385,14 @@ its stream. No application-level response multiplexer is needed for Iroh.
    route choice and [`open_bi()`](https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html#method.open_bi)
    in submission order. Give each call its own stream, decoder, reply
    channel and cancellation state. Wait for stream credit with a deadline.
-   The five-second Iroh setup deadline includes waiting for QUIC credit and
-   the outgoing frame permit. This leaves time for automatic fallback within
-   the ten-second route deadline.
+   After FIFO admission, allow two seconds for Iroh setup in auto mode
+   and five seconds for forced Iroh. This includes discovery, handshake
+   capacity, transmit bytes and QUIC stream credit. The overall route
+   preparation deadline is ten seconds. An application can time out sooner.
+   Market discovery allows five seconds for `RetrieveOffers` after a
+   broadcast. Set `MARKET_RETRIEVE_OFFERS_TIMEOUT` to a duration such as
+   `7500ms` to change this deadline. Longer waits also delay the next
+   broadcast in the sequential receiver.
 3. Write exactly one existing GSB `CallRequest` and finish the request half.
    No separate RPC preface is needed. Each frame is the existing
    `u32be(length) || protobuf Packet` from `codec::encode_message`. The
@@ -433,9 +446,10 @@ The [connection pool](../../core/net/src/hybrid/iroh/pool.rs) charges
 each connection to its initiator for its entire life. An inbound session
 can carry outbound calls without consuming an outbound connection slot.
 The daemon reserves slots before authentication and releases them on
-failure, cancellation or removal. It reserves capacity separately for
-inbound and outbound handshakes. The outgoing setup deadline of five
-seconds includes waiting for a handshake slot.
+failure, cancellation or removal. It tracks inbound and outbound handshakes
+separately. Only the dialler that holds the endpoint lock takes an outbound
+handshake slot. When capacity is exhausted, actively refuse connections
+through approved relays so that the sender can fall back promptly.
 
 Set these variables on the daemon and restart it. All settings take
 integer values. Invalid values produce a warning and use the default
@@ -445,23 +459,27 @@ capped at the corresponding connection maximum.
 
 | Environment variable | Default | Range |
 | --- | ---: | --- |
-| `YA_NET_IROH_INBOUND_MAX_CONNECTIONS` | 64 | 1–65536 |
+| `YA_NET_IROH_INBOUND_MAX_CONNECTIONS` | 256 | 1–65536 |
 | `YA_NET_IROH_OUTBOUND_MAX_CONNECTIONS` | 4096 | 1–65536 |
-| `YA_NET_IROH_INBOUND_HIGH_WATER_MARK` | 48 | 0 to inbound maximum minus one |
+| `YA_NET_IROH_INBOUND_HIGH_WATER_MARK` | 192 | 0 to inbound maximum minus one |
 | `YA_NET_IROH_OUTBOUND_HIGH_WATER_MARK` | 3072 | 0 to outbound maximum minus one |
-| `YA_NET_IROH_INBOUND_MAX_HANDSHAKES` | 8 | 1 to the smaller of 1024 and the inbound maximum |
+| `YA_NET_IROH_INBOUND_MAX_HANDSHAKES` | 32 | 1 to the smaller of 1024 and the inbound maximum |
 | `YA_NET_IROH_OUTBOUND_MAX_HANDSHAKES` | 32 | 1 to the smaller of 1024 and the outbound maximum |
 | `YA_NET_IROH_INBOUND_PER_PEER` | 4 | 1 to the inbound maximum |
 | `YA_NET_IROH_POOL_SWEEP_SECS` | 5 | 1–300 |
 | `YA_NET_IROH_POOL_MIN_IDLE_SECS` | 10 | 0–3600 |
-| `YA_NET_IROH_SESSION_LIFETIME_SECS` | 1800 | 1–86400 |
+| `YA_NET_IROH_POOL_MAX_IDLE_SECS` | 900 | 1–86400 |
+| `YA_NET_IROH_SESSION_LIFETIME_SECS` | 10800 | 1–86400 |
 
 Each sweep considers the two directions separately. Above the high water
 mark it starts draining up to one eighth of the excess, rounded up, starting with
 the least recently used idle sessions. An eligible session has no RPC
-streams and has been idle for at least the configured minimum. At 64
-inbound sessions with the default settings the first sweep can select
-two idle connections. It leaves the outbound pool alone.
+streams and has been idle for at least the configured minimum. With 256
+inbound sessions and the default settings, the first sweep can select
+eight idle connections. The outbound pool is independent. Even below the
+high water mark, drain any session that reaches the maximum idle duration.
+The default idle limit is 15 minutes. QUIC keep-alives and Market
+broadcasts over ya-relay do not reset this timer.
 
 At the hard limit, a new arrival cannot displace an existing connection.
 A full inbound pool with no idle candidates starts draining the oldest
@@ -472,40 +490,53 @@ rotation. It checks the per-peer limit independently for a verified Golem
 default ID and an Iroh endpoint ID. Aliases share the default ID's budget.
 Separate identities on separate endpoints can still compete for slots.
 
-The lifetime check runs on each sweep. Each side reserves one unidirectional
-stream for GOAWAY. The retiring side stops opening RPCs and sends byte 1
+The default session lifetime is three hours. At the next sweep, the daemon
+starts draining the session even if calls are active. Each side reserves
+one unidirectional stream for GOAWAY. The retiring side stops opening RPCs and sends byte 1
 followed by the first unused bidirectional stream index as a big-endian
 `u64`. Its peer stops opening RPCs and sends its own cutoff. Continue to
 accept requests reserved below the peer's cutoff, including requests that
 arrive after GOAWAY. Each endpoint sends FIN once its active calls finish.
-Close an idle session after mutual acknowledgement. Limit the wait for
-a reciprocal header to ten seconds. If the exchange fails or times out,
+After receiving the peer's FIN and the transport acknowledgement for
+the local FIN, release the idle session without waiting for the next sweep.
+Limit the wait for a reciprocal header to ten seconds. If the exchange fails or times out,
 stop accepting new RPC streams. Finish admitted calls, including any stream
 waiting for a read permit. Retire the unresponsive session after twenty
 idle seconds. Explicit disconnect, identity changes and connection failures
-can still interrupt calls. The hard limit counts
-sessions that are draining. A failed handshake puts only that endpoint on
+can still interrupt calls. The hard limit counts draining sessions. A failed handshake puts only that endpoint on
 cooldown. When that list fills, discard the oldest cooldown.
 A local `connection-limit` does not trigger a peer failure backoff. An
 unsent automatic request can fall back to ya-relay.
 
-The limits describe capacity. Actual throughput and memory use depend on
-the workload. The RPC limits remain 16 streams per connection per direction
-and two pools of 32 frame permits across the daemon. A receiver can wait
-with one accepted stream per connection when read permits run out. Release
-the read permit at dispatch and the write permit after sending the request.
-Reacquire capacity to buffer each reply. A slow handler waiting for the
-next chunk does not occupy a frame permit. The router
-allows up to the larger of 256 and the outbound connection maximum in
-pending route queues, with a shared 64 MiB limit on queued frame bytes.
+Each connection allows 16 RPC streams per direction. The QUIC receive
+windows are 1 MiB per stream and 4 MiB per connection. The send window
+is 4 MiB per connection. A ten-second body read deadline restarts after
+each successful read.
+
+Iroh budgets 64 MiB each for receiving and sending framed data across
+the daemon. Each connection has an 8 MiB limit in each direction. Read the
+four-byte length before reserving receive capacity. Reserve requests in
+stream order and read their bodies concurrently. Release receive bytes at
+dispatch and transmit bytes after the write. Before reading the next reply,
+reserve space in the local channel. A slow consumer then waits without
+holding frame credits. Closing the channel cancels the RPC stream.
+
+Each of Reliable, Transfer and UDP has an independent 64 MiB send queue
+and its own route table. Each table allows the larger of 256 and the
+outbound connection limit in pending routes. Reliable allows 64 pending
+sends per route. UDP and Transfer charge at least 1 KiB per queued packet
+and have no 64-packet cutoff. UDP skips the FIFO. Full queues reject new
+sends. These budgets exclude QUIC windows, task overhead and data already
+delivered to the service bus.
 See [CLI diagnostics](iroh-cli.md#inspect-connection-budgets).
 
 ### Resource limits and observability
 
 Check the 4 MiB frame limit and queue budgets against GSB payload fixtures
 and CI memory measurements before rollout. Route oversized outbound requests
-through ya-relay before submission when possible. A reply that exceeds
-the protocol limit fails on the original path. Validate large streaming
+through ya-relay before submission when possible. If the encoded reply would
+exceed the limit, return a terminal GSB `ServiceFailure` on the same
+stream with the original request ID. Never replay it on another path. Validate large streaming
 replies before enabling the transport for their callers.
 
 Use the existing metrics facade. Count route choices, cache outcomes,
