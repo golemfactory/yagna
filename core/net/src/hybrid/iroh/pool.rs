@@ -78,8 +78,8 @@ impl Settings {
             per_peer: number("INBOUND_PER_PEER", 4.min(inbound.max), 1, inbound.max),
             sweep: Duration::from_secs(number("POOL_SWEEP_SECS", 5, 1, 300) as u64),
             min_idle: Duration::from_secs(number("POOL_MIN_IDLE_SECS", 10, 0, 3600) as u64),
-            max_idle: Duration::from_secs(number("POOL_MAX_IDLE_SECS", 120, 1, 86400) as u64),
-            lifetime: Duration::from_secs(number("SESSION_LIFETIME_SECS", 1800, 1, 86400) as u64),
+            max_idle: Duration::from_secs(number("POOL_MAX_IDLE_SECS", 900, 1, 86400) as u64),
+            lifetime: Duration::from_secs(number("SESSION_LIFETIME_SECS", 10_800, 1, 86400) as u64),
         }
     }
 }
@@ -384,7 +384,8 @@ mod tests {
         let outgoing = Budget::new(cfg.outbound);
         assert_eq!(cfg.inbound.max, 256);
         assert_eq!(cfg.inbound.high, 192);
-        assert_eq!(cfg.max_idle, Duration::from_secs(120));
+        assert_eq!(cfg.max_idle, Duration::from_secs(15 * 60));
+        assert_eq!(cfg.lifetime, Duration::from_secs(3 * 60 * 60));
         assert_eq!(cfg.outbound.high, 3072);
         let incoming_slots: Vec<_> = (0..cfg.inbound.max)
             .map(|_| incoming.reserve().unwrap())
@@ -446,7 +447,7 @@ mod tests {
         assert_eq!(cfg.sweep, Duration::from_secs(5));
         assert_eq!(cfg.min_idle, Duration::from_secs(20));
         assert_eq!(cfg.max_idle, Duration::from_secs(90));
-        assert_eq!(cfg.lifetime, Duration::from_secs(1800));
+        assert_eq!(cfg.lifetime, Duration::from_secs(3 * 60 * 60));
     }
 
     #[test]

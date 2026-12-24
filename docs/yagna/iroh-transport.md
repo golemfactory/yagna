@@ -468,8 +468,8 @@ capped at the corresponding connection maximum.
 | `YA_NET_IROH_INBOUND_PER_PEER` | 4 | 1 to the inbound maximum |
 | `YA_NET_IROH_POOL_SWEEP_SECS` | 5 | 1–300 |
 | `YA_NET_IROH_POOL_MIN_IDLE_SECS` | 10 | 0–3600 |
-| `YA_NET_IROH_POOL_MAX_IDLE_SECS` | 120 | 1–86400 |
-| `YA_NET_IROH_SESSION_LIFETIME_SECS` | 1800 | 1–86400 |
+| `YA_NET_IROH_POOL_MAX_IDLE_SECS` | 900 | 1–86400 |
+| `YA_NET_IROH_SESSION_LIFETIME_SECS` | 10800 | 1–86400 |
 
 Each sweep considers the two directions separately. Above the high water
 mark it starts draining up to one eighth of the excess, rounded up, starting with
@@ -478,7 +478,8 @@ streams and has been idle for at least the configured minimum. With 256
 inbound sessions and the default settings, the first sweep can select
 eight idle connections. The outbound pool is independent. Even below the
 high water mark, drain any session that reaches the maximum idle duration.
-QUIC keep-alive traffic does not reset this application idle timer.
+The default idle limit is 15 minutes. QUIC keep-alives and Market
+broadcasts over ya-relay do not reset this timer.
 
 At the hard limit, a new arrival cannot displace an existing connection.
 A full inbound pool with no idle candidates starts draining the oldest
@@ -489,8 +490,9 @@ rotation. It checks the per-peer limit independently for a verified Golem
 default ID and an Iroh endpoint ID. Aliases share the default ID's budget.
 Separate identities on separate endpoints can still compete for slots.
 
-The lifetime check runs on each sweep. Each side reserves one unidirectional
-stream for GOAWAY. The retiring side stops opening RPCs and sends byte 1
+The default session lifetime is three hours. At the next sweep, the daemon
+starts draining the session even if calls are active. Each side reserves
+one unidirectional stream for GOAWAY. The retiring side stops opening RPCs and sends byte 1
 followed by the first unused bidirectional stream index as a big-endian
 `u64`. Its peer stops opening RPCs and sends its own cutoff. Continue to
 accept requests reserved below the peer's cutoff, including requests that

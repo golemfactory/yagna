@@ -138,9 +138,11 @@ the connections appear in the authenticated session counts.
 A requestor that needs a larger pool can set these variables before starting
 the daemon. Check available memory and relay capacity under a representative
 load. See the [connection budgets](iroh-transport.md#connection-budgets)
-for all settings and the rotation policy. A session with no calls for
-120 seconds starts draining on the next sweep. Set
-`YA_NET_IROH_POOL_MAX_IDLE_SECS` to change this interval.
+for all settings and the rotation policy. By default, a session starts
+draining after 15 minutes of inactivity or three hours of total lifetime.
+Pool pressure can trigger earlier rotation. Admitted calls can finish.
+Set `YA_NET_IROH_POOL_MAX_IDLE_SECS` and `YA_NET_IROH_SESSION_LIFETIME_SECS`
+in seconds to change these thresholds.
 
 ```sh
 export YA_NET_IROH_OUTBOUND_MAX_CONNECTIONS=8192

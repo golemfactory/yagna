@@ -1053,19 +1053,24 @@ mod tests {
                 fast.await;
                 ping(&to, (target, a_id), "reverse").await;
                 assert_eq!(from.snapshot().active_streams, 1);
-                // Sustained saturation and age retire sessions without cutting
-                // off the active request in either direction.
+                // Active calls survive the idle limit. Age and pressure can
+                // retire both ends without cutting off an admitted call.
+                let expiry = from.created + config.lifetime;
+                caller_pool.sweep(&config, expiry - Duration::from_secs(1));
+                assert!(caller_pool.get((caller, target)).is_some());
                 let reserved = from.open((a_id, b_id), MAX_FRAME).await.unwrap();
                 pool.sweep(&config, to.created + config.min_idle + config.sweep);
+                assert!(to.draining.get());
+                caller_pool.sweep(&config, expiry);
+                assert!(from.draining.get());
+                assert!(from.conn.close_reason().is_none());
                 while from.remote_end.get().is_none() || to.remote_end.get().is_none() {
                     tokio::task::yield_now().await;
                 }
-                assert!(from.draining.get());
                 // A request reserved before GOAWAY may arrive after it.
                 ping_on(reserved, (a_id, b_id), "fast").await;
                 assert!(from.open((caller, target), MAX_FRAME).await.is_err());
                 assert!(caller_pool.get((caller, target)).is_none());
-                assert!(to.draining.get());
                 assert!(pool.get((target, caller)).is_none());
                 assert!(inbound_budget.reserve().is_err());
                 release.notify_one();
