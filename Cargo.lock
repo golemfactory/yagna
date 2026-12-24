@@ -11117,6 +11117,7 @@ dependencies = [
  "uuid 0.8.2",
  "ya-client-model",
  "ya-core-model",
+ "ya-exeunit-link",
  "ya-gsb-http-proxy",
  "ya-net",
  "ya-persistence",
@@ -11379,6 +11380,7 @@ dependencies = [
  "ya-compile-time-utils",
  "ya-core-model",
  "ya-counters",
+ "ya-exeunit-link",
  "ya-framework-basic",
  "ya-gsb-http-proxy",
  "ya-manifest-utils",
@@ -11394,6 +11396,21 @@ dependencies = [
  "ya-utils-path",
  "ya-utils-process",
  "yansi 0.5.1",
+]
+
+[[package]]
+name = "ya-exeunit-link"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.31",
+ "iroh",
+ "iroh-tickets",
+ "log",
+ "tokio",
+ "tokio-util",
+ "ya-service-bus",
+ "ya-utils-networking",
 ]
 
 [[package]]

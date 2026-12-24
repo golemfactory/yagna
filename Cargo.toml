@@ -27,7 +27,7 @@ system-test = [
 ]
 # Temporary to make goth integration tests work
 central-net = ['ya-net/central-net']
-iroh = ['ya-net/iroh']
+iroh = ['ya-net/iroh', 'ya-activity/iroh']
 encryption = ['ya-net/encryption']
 encryption-strict = ['encryption', 'ya-net/encryption-strict']
 packet-trace-enable = [
@@ -246,6 +246,7 @@ members = [
   "core/vpn",
   "exe-unit/components/counters",
   "exe-unit/components/gsb-http-proxy",
+  "exe-unit/components/link",
   "exe-unit",
   "exe-unit/runtime-api",
   "exe-unit/tokio-process-ns",

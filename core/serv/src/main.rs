@@ -583,6 +583,10 @@ impl ServiceCommand {
                 // if RUST_LOG is default, then set ya_payment::service to debug (investigating rare deadlocks)
                 if is_rust_log_default {
                     module_filters.push(("ya_payment::service", log::LevelFilter::Debug));
+                    // iroh logs every packet it sends at info, and its spans
+                    // under the name of the tracing crate.
+                    module_filters.push(("iroh", log::LevelFilter::Warn));
+                    module_filters.push(("tracing::span", log::LevelFilter::Warn));
                 }
 
                 let logger_handle = start_logger(

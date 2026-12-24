@@ -28,6 +28,10 @@ pub mod agreement;
 pub mod crypto;
 pub mod error;
 mod handlers;
+#[cfg(feature = "iroh")]
+// The link is not started in SGX builds: `Exec` is not bound there.
+#[cfg_attr(feature = "sgx", allow(dead_code))]
+mod link;
 pub mod logger;
 pub mod manifest;
 pub mod message;

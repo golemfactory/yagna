@@ -55,6 +55,8 @@ pub struct ExeUnit<R: Runtime> {
     pub(crate) transfers: Addr<TransferService>,
     pub(crate) services: Vec<Box<dyn ServiceControl>>,
     pub(crate) shutdown_tx: broadcast::Sender<()>,
+    #[cfg(feature = "iroh")]
+    pub(crate) link: Option<crate::link::Link>,
 }
 
 impl<R: Runtime> ExeUnit<R> {
@@ -78,6 +80,8 @@ impl<R: Runtime> ExeUnit<R> {
                 Box::new(ServiceAddr::new(runtime)),
             ],
             shutdown_tx,
+            #[cfg(feature = "iroh")]
+            link: None,
         }
     }
 
@@ -429,6 +433,25 @@ impl<R: Runtime> Actor for ExeUnit<R> {
                     &srv_id,
                     addr.clone().recipient(),
                 );
+
+                #[cfg(feature = "iroh")]
+                {
+                    actix_rpc::bind::<activity::GetExeUnitAddress>(
+                        &srv_id,
+                        addr.clone().recipient(),
+                    );
+                    actix_rpc::bind::<activity::AddControlMachine>(
+                        &srv_id,
+                        addr.clone().recipient(),
+                    );
+                    // Waited for: the endpoint is up before the activity is
+                    // reported as initialized, so a requestor never asks for
+                    // the address too early.
+                    crate::link::Link::start(srv_id)
+                        .into_actor(self)
+                        .map(|link, this, _| this.link = link)
+                        .wait(ctx);
+                }
             }
         }
 

@@ -4,6 +4,9 @@ version = "0.4.0"
 authors = ["Golem Factory <contact@golem.network>"]
 edition = "2018"
 
+[features]
+iroh = ["dep:ya-exeunit-link"]
+
 [dependencies]
 ya-core-model = { workspace = true, features = ["activity", "market"] }
 ya-client-model = { workspace = true, features = ["sgx"] }
@@ -14,6 +17,7 @@ ya-service-api-interfaces.workspace = true
 ya-service-api-web.workspace = true
 ya-service-bus = { workspace = true }
 ya-gsb-http-proxy = { path = "../../exe-unit/components/gsb-http-proxy" }
+ya-exeunit-link = { path = "../../exe-unit/components/link", optional = true }
 
 actix-web = "4"
 actix-http = "3"
